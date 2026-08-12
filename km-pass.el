@@ -49,6 +49,26 @@
   :group 'tools
   :prefix "km-pass-")
 
+(defface km-pass-title-face
+  '((t :inherit variable-pitch :height 1.3 :weight bold))
+  "Face used for titles in `km-pass' buffers."
+  :group 'km-pass)
+
+(defface km-pass-section-face
+  '((t :inherit font-lock-function-name-face :weight bold))
+  "Face used for section headings in `km-pass' buffers."
+  :group 'km-pass)
+
+(defface km-pass-diagnostic-label-face
+  '((t :inherit font-lock-keyword-face))
+  "Face used for labels in `km-pass-doctor'."
+  :group 'km-pass)
+
+(defface km-pass-diagnostic-value-face
+  '((t :inherit font-lock-string-face))
+  "Face used for ordinary values in `km-pass-doctor'."
+  :group 'km-pass)
+
 (defcustom km-pass-program "pass"
   "The pass executable used by `km-pass'."
   :type 'string
@@ -143,6 +163,14 @@ Set this to nil to include images regardless of age."
 (defvar-local km-pass-current-entry nil
   "The entry owned by the current dedicated `km-pass' buffer.")
 
+(defun km-pass--substitute-command-keys (string)
+  "Substitute command key references in STRING for the current buffer.
+
+STRING uses the notation documented by `substitute-command-keys'.  Keeping
+key hints in this form makes them follow user customizations and the active
+local keymap."
+  (substitute-command-keys string))
+
 (defun km-pass--entry-header-line ()
   "Return a header line displaying `km-pass-current-entry'."
   (concat
@@ -151,7 +179,8 @@ Set this to nil to include images regardless of age."
    " — "
    (propertize (or km-pass-current-entry "no entry") 'face 'bold)
    (if (derived-mode-p 'km-pass-edit-mode)
-       "   C-c C-c saves; C-c C-k cancels"
+       (km-pass--substitute-command-keys
+        "   \\[km-pass-edit-save] saves; \\[km-pass-edit-cancel] cancels")
      "")))
 (defvar km-pass--clipboard-cell nil)
 (defvar km-pass--clipboard-value nil)
@@ -527,8 +556,8 @@ DESCRIPTION is safe text describing the value; it must not contain VALUE."
 (define-derived-mode km-pass-edit-mode text-mode "km-pass Edit"
   "Major mode for editing a password-store entry in memory.
 
-Use \[km-pass-edit-save] to send the contents to pass and
-\[km-pass-edit-cancel] to discard them."
+Use \\[km-pass-edit-save] to send the contents to pass and
+\\[km-pass-edit-cancel] to discard them."
   (setq-local backup-inhibited t)
   (setq-local auto-save-default nil)
   (setq-local create-lockfiles nil)
@@ -581,7 +610,9 @@ Use \[km-pass-edit-save] to send the contents to pass and
                 km-pass-edit-new-entry-p t)
     (set-buffer-modified-p t)
     (goto-char (point-min))
-    (message "Enter the password on the first line; C-c C-c saves")))
+    (message
+     (km-pass--substitute-command-keys
+      "Enter the password on the first line; \\[km-pass-edit-save] saves"))))
 
 (defun km-pass-edit-save ()
   "Save the current `km-pass-edit-mode' buffer through pass."
@@ -739,7 +770,7 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
         (data km-pass-view-entry-data)
         (entry km-pass-current-entry))
     (erase-buffer)
-    (insert (propertize entry 'face '(:height 1.3 :weight bold)) "\n\n")
+    (insert (propertize entry 'face 'km-pass-title-face) "\n\n")
     (km-pass--insert-view-line
      "Password"
      (if km-pass-view-secret-visible
@@ -752,9 +783,14 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
     (when (km-pass-entry-data-otp-uris data)
       (km-pass--insert-view-line "OTP" "configured" 'success))
     (insert "\n"
-            (propertize
-             "p password   u username   f field   o OTP   v reveal   e edit   . actions"
-             'face 'shadow))
+            (km-pass--substitute-command-keys
+             (concat "\\[km-pass-copy-password] password   "
+                     "\\[km-pass-copy-username] username   "
+                     "\\[km-pass-copy-entry-field] field   "
+                     "\\[km-pass-copy-otp] OTP   "
+                     "\\[km-pass-view-toggle-secret] reveal   "
+                     "\\[km-pass-edit] edit   "
+                     "\\[km-pass-entry-transient] actions")))
     (goto-char (point-min))))
 
 ;;;###autoload
@@ -1379,6 +1415,22 @@ preview."
 
 ;;; Diagnostics
 
+(defun km-pass--diagnostic-line (label value &optional face)
+  "Return a fontified diagnostic line for LABEL and VALUE.
+
+FACE is applied to VALUE and defaults to
+`km-pass-diagnostic-value-face'."
+  (concat "  "
+          (propertize (concat label ":")
+                      'face 'km-pass-diagnostic-label-face)
+          " "
+          (propertize (format "%s" value)
+                      'face (or face 'km-pass-diagnostic-value-face))))
+
+(defun km-pass--diagnostic-section (title)
+  "Return a fontified diagnostic section TITLE."
+  (propertize title 'face 'km-pass-section-face))
+
 (defun km-pass--diagnostic-program (program args)
   "Return diagnostic lines for PROGRAM invoked with ARGS."
   (condition-case err
@@ -1388,13 +1440,20 @@ preview."
                             (concat (km-pass-process-result-stdout result)
                                     (km-pass-process-result-stderr result))
                             "\n" t))))
-        (list (format "  executable: %s" resolved)
-              (format "  status: %s"
-                      (if (zerop (km-pass-process-result-status result))
-                          "available" "failed"))
-              (format "  version: %s" (or version "unknown"))))
-    (error (list (format "  status: unavailable (%s)"
-                         (error-message-string err))))))
+        (list (km-pass--diagnostic-line
+               "executable" resolved 'font-lock-constant-face)
+              (if (zerop (km-pass-process-result-status result))
+                  (km-pass--diagnostic-line "status" "available" 'success)
+                (km-pass--diagnostic-line "status" "failed" 'error))
+              (km-pass--diagnostic-line
+               "version" (or version "unknown")
+               (if version 'km-pass-diagnostic-value-face 'warning))))
+    (error
+     (list
+      (km-pass--diagnostic-line
+       "status"
+       (format "unavailable (%s)" (error-message-string err))
+       'error)))))
 
 ;;;###autoload
 (defun km-pass-doctor ()
@@ -1406,36 +1465,51 @@ preview."
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (propertize "km-pass diagnostics\n\n"
-                            'face '(:height 1.3 :weight bold)))
-        (insert "pass\n"
+                            'face 'km-pass-title-face))
+        (insert (km-pass--diagnostic-section "pass") "\n"
                 (string-join
                  (km-pass--diagnostic-program km-pass-program '("--version"))
                  "\n")
                 "\n\n")
-        (insert "zbarimg\n"
+        (insert (km-pass--diagnostic-section "zbarimg") "\n"
                 (string-join
                  (km-pass--diagnostic-program
                   km-pass-zbarimg-program '("--version"))
                  "\n")
                 "\n\n")
-        (insert "password store\n"
-                (format "  directory: %s\n" store)
-                (format "  readable: %s\n"
-                        (if (file-readable-p store) "yes" "no"))
-                (format "  entries: %d\n\n" (length (km-pass-list-entries))))
-        (insert "screenshots\n"
-                (format "  directories: %s\n"
-                        (if-let* ((directories
-                                   (km-pass--screenshot-directories)))
-                            (string-join directories ", ")
-                          "none"))
-                (format "  recent images: %d\n\n"
-                        (length (km-pass-recent-screenshots))))
-        (insert "Emacs\n"
-                (format "  version: %s\n" emacs-version)
-                (format "  system: %s\n" system-type)
-                (format "  PNG support: %s\n"
-                        (if (image-type-available-p 'png) "yes" "no")))
+        (let ((readable (file-readable-p store)))
+          (insert (km-pass--diagnostic-section "password store") "\n"
+                  (km-pass--diagnostic-line
+                   "directory" store 'font-lock-constant-face)
+                  "\n"
+                  (km-pass--diagnostic-line
+                   "readable" (if readable "yes" "no")
+                   (if readable 'success 'error))
+                  "\n"
+                  (km-pass--diagnostic-line
+                   "entries" (length (km-pass-list-entries))
+                   'font-lock-constant-face)
+                  "\n\n"))
+        (let ((directories (km-pass--screenshot-directories)))
+          (insert (km-pass--diagnostic-section "screenshots") "\n"
+                  (km-pass--diagnostic-line
+                   "directories"
+                   (if directories (string-join directories ", ") "none")
+                   (if directories 'font-lock-constant-face 'warning))
+                  "\n"
+                  (km-pass--diagnostic-line
+                   "recent images" (length (km-pass-recent-screenshots))
+                   'font-lock-constant-face)
+                  "\n\n"))
+        (let ((png-support (image-type-available-p 'png)))
+          (insert (km-pass--diagnostic-section "Emacs") "\n"
+                  (km-pass--diagnostic-line "version" emacs-version)
+                  "\n"
+                  (km-pass--diagnostic-line "system" system-type)
+                  "\n"
+                  (km-pass--diagnostic-line
+                   "PNG support" (if png-support "yes" "no")
+                   (if png-support 'success 'warning))))
         (goto-char (point-min))
         (special-mode)))
     (pop-to-buffer buffer)))
