@@ -1,6 +1,6 @@
 #+OPTIONS: ^:nil tags:nil num:nil
 
-* km-pass
+* About
 
 =km-pass= is a complete, opinionated Emacs interface for the [[https://www.passwordstore.org/][pass]] - standard Unix
 password manager. It provides:
@@ -11,18 +11,19 @@ password manager. It provides:
 - password generation, rename, move, and deletion;
 - timed clearing of passwords, fields, and one-time codes from the clipboard;
 - visual OTP import from screenshots with live image preview;
-- macOS-aware screenshot and Homebrew executable discovery; and
+- platform-aware macOS and GNU/Linux screenshot and executable discovery; and
 - a diagnostic command for setup problems.
 
 * Requirements
 
 The minimum supported Emacs version is 28.1.
 
-| Program  | Description                               |
-|----------+-------------------------------------------|
-| [[https://www.passwordstore.org/][pass]]     | The standard unix password manager        |
-| [[https://github.com/tadfisher/pass-otp][pass-otp]] | The command-line extension                |
-| [[https://github.com/mchehab/zbar][zbarimg]]  | QR code reader used for visual OTP import |
+| Program             | Required for  | Description                               |
+|---------------------+---------------+-------------------------------------------|
+| [[https://www.passwordstore.org/][pass]]                | All features  | The standard Unix password manager        |
+| [[https://www.gnupg.org/][GnuPG]] (gpg or gpg2) | All features  | Encryption backend used by =pass=         |
+| [[https://github.com/tadfisher/pass-otp][pass-otp]]            | OTP features  | The =pass= command-line extension         |
+| [[https://github.com/mchehab/zbar][zbarimg]]             | Visual import | QR code reader used for screenshot import |
 
 On macOS with Homebrew:
 
@@ -30,8 +31,28 @@ On macOS with Homebrew:
 brew install pass pass-otp zbar gnupg
 #+end_src
 
-The OTP packages are needed only for OTP operations.  Basic password browsing,
-copying, editing, and generation require =pass= and GPG.
+On Debian:
+
+#+begin_src shell :eval no
+sudo apt install pass pass-otp zbar-tools gnupg
+#+end_src
+
+On Ubuntu (where the extension is packaged under its older name):
+
+#+begin_src shell :eval no
+sudo apt install pass pass-extension-otp zbar-tools gnupg
+#+end_src
+
+On Fedora:
+
+#+begin_src shell :eval no
+sudo dnf install pass pass-otp zbar
+#+end_src
+
+Package availability and names can differ on older distribution releases.  The
+OTP extension and =zbarimg= are needed only for OTP operations and visual
+import, respectively.  Basic password browsing, copying, editing, and
+generation require =pass= and GnuPG.
 
 * Installation
 
@@ -88,8 +109,11 @@ it creates a new OTP entry.  The user does not need to choose between the
 low-level =pass otp append= and =pass otp insert= verbs.
 
 Recent screenshots are sorted newest first.  On macOS, =km-pass= reads the
-configured screenshot destination and falls back to =~/Desktop=.  Customize
-=km-pass-screenshot-directories= to search other locations.
+configured screenshot destination and falls back to =~/Desktop=.  On
+GNU/Linux, it reads the XDG pictures and desktop directories and checks both
+the pictures directory and its =Screenshots= subdirectory.  Conventional
+=~/Pictures/Screenshots=, =~/Pictures=, and =~/Desktop= paths are fallbacks.
+Customize =km-pass-screenshot-directories= to replace automatic discovery.
 
 * Browser
 
@@ -117,22 +141,6 @@ sorting behavior.
 | =q=          | Quit the browser window                         |
 
 
-* Entry context and prefix arguments
-
-=km-pass= does not keep a globally selected or remembered entry.  Commands run
-from an ordinary buffer, including an Emacs Lisp buffer, always prompt for an
-entry.
-
-Only dedicated buffers have implicit context:
-
-- a browser command uses the entry on the current row;
-- an entry-view command uses the entry owned by that view; and
-- an entry-edit command uses the entry owned by that editor.
-
-The context is buffer-local and is displayed in the buffer's header line.  It
-cannot leak into unrelated buffers.  Use a prefix argument, for example
-=C-u M-x km-pass-copy-password=, to force an entry prompt even from a dedicated
-entry buffer or browser row.
 
 * Entry viewing and editing
 
@@ -166,9 +174,13 @@ Set it to nil to disable automatic clearing.
 * Configuration
 
 #+begin_src elisp :eval no
-;; Explicit executable paths are useful when GUI Emacs has a smaller PATH.
-(setq km-pass-program "/opt/homebrew/bin/pass")
-(setq km-pass-zbarimg-program "/opt/homebrew/bin/zbarimg")
+;; Explicit paths are useful when automatic discovery is not enough.
+;; macOS with Apple Silicon Homebrew:
+;; (setq km-pass-program "/opt/homebrew/bin/pass")
+;; (setq km-pass-zbarimg-program "/opt/homebrew/bin/zbarimg")
+;; Typical GNU/Linux locations:
+;; (setq km-pass-program "/usr/bin/pass")
+;; (setq km-pass-zbarimg-program "/usr/bin/zbarimg")
 
 ;; Search screenshots in these directories instead of auto-discovery.
 (setq km-pass-screenshot-directories
@@ -204,9 +216,11 @@ Run =M-x km-pass-doctor=.  It reports non-secret information about:
 - screenshot directories and recent-image count;
 - Emacs, operating system, and PNG support.
 
-On macOS, if =zbarimg= is missing, install the Homebrew =zbar= formula—not the
-Debian/Ubuntu =zbar-tools= package.  If commands work in Terminal but not GUI
-Emacs, customize the executable variables or repair =exec-path=.
+On macOS, =zbarimg= is supplied by the Homebrew =zbar= formula.  On
+Debian/Ubuntu it is supplied by =zbar-tools=, and on Fedora by =zbar=.  If
+commands work in a terminal but not GUI Emacs, =km-pass= also checks common
+Homebrew and GNU/Linux executable directories.  Customize the executable
+variables or repair =exec-path= when using a nonstandard location.
 
 * Security notes
 

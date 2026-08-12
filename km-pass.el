@@ -93,8 +93,10 @@ Set this to nil or zero to disable automatic clearing."
 (defcustom km-pass-screenshot-directories nil
   "Directories searched for recent OTP screenshots.
 
-When nil, `km-pass' discovers the macOS screenshot directory and falls back to
-the desktop directory."
+When nil, `km-pass' discovers the configured macOS screenshot directory.  On
+GNU/Linux it searches the XDG pictures and desktop directories, including a
+Screenshots subdirectory.  Conventional desktop and pictures directories are
+used as fallbacks."
   :type '(repeat directory)
   :group 'km-pass)
 
@@ -141,24 +143,6 @@ Set this to nil to include images regardless of age."
 (defvar-local km-pass-current-entry nil
   "The entry owned by the current dedicated `km-pass' buffer.")
 
-(defun km-pass--clear-obsolete-entry-state ()
-  "Remove sticky entry state left by earlier `km-pass' 0.2 builds."
-  (dolist (symbol '(km-pass--transient-entry
-                    km-pass-view-entry-name
-                    km-pass-edit-entry-name))
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (local-variable-p symbol)
-          (kill-local-variable symbol))))
-    (when (boundp symbol)
-      (makunbound symbol)))
-  (dolist (function '(km-pass-select-entry
-                      km-pass-clear-selected-entry))
-    (when (fboundp function)
-      (fmakunbound function))))
-
-(km-pass--clear-obsolete-entry-state)
-
 (defun km-pass--entry-header-line ()
   "Return a header line displaying `km-pass-current-entry'."
   (concat
@@ -195,14 +179,40 @@ Set this to nil to include images regardless of age."
 
 (defun km-pass--program-candidates (program)
   "Return plausible executable paths for PROGRAM."
-  (delete-dups
-   (delq nil
-         (list program
-               (executable-find program)
-               (and (eq system-type 'darwin)
-                    (expand-file-name program "/opt/homebrew/bin/"))
-               (and (eq system-type 'darwin)
-                    (expand-file-name program "/usr/local/bin/"))))))
+  (let ((fallback-directories
+         (pcase system-type
+           ('darwin
+            '("/opt/homebrew/bin/" "/usr/local/bin/" "~/.local/bin/"
+              "/usr/bin/" "/bin/"))
+           ('gnu/linux
+            '("~/.local/bin/" "/home/linuxbrew/.linuxbrew/bin/"
+              "/usr/local/bin/" "/usr/bin/" "/bin/"))
+           (_ '("~/.local/bin/" "/usr/local/bin/" "/usr/bin/" "/bin/")))))
+    (delete-dups
+     (delq nil
+           (append
+            (list program (executable-find program))
+            (when (equal program (file-name-nondirectory program))
+              (mapcar (lambda (directory)
+                        (expand-file-name program directory))
+                      fallback-directories)))))))
+
+(defun km-pass--program-install-hint (program)
+  "Return a platform-specific installation hint for PROGRAM."
+  (cond
+   ((equal program km-pass-zbarimg-program)
+    (pcase system-type
+      ('darwin "; with Homebrew, install it using `brew install zbar'")
+      ('gnu/linux
+       "; install the package providing zbarimg (often `zbar-tools' or `zbar')")
+      (_ "")))
+   ((equal program km-pass-program)
+    (pcase system-type
+      ('darwin "; with Homebrew, install it using `brew install pass'")
+      ('gnu/linux
+       "; install the `pass' package with your distribution's package manager")
+      (_ "")))
+   (t "")))
 
 (defun km-pass--resolve-program (program &optional purpose)
   "Resolve PROGRAM to an executable or signal a useful error.
@@ -221,10 +231,7 @@ PURPOSE is a human-readable description used in the error message."
        (if (equal program km-pass-zbarimg-program)
            'km-pass-zbarimg-program
          'km-pass-program)
-       (if (and (eq system-type 'darwin)
-                (equal program km-pass-zbarimg-program))
-           "; with Homebrew, install it using `brew install zbar'"
-         ""))))
+       (km-pass--program-install-hint program))))
 
 (defun km-pass--call (program args &optional input)
   "Run PROGRAM with ARGS and optional standard INPUT.
@@ -1062,6 +1069,31 @@ Return a plist.  The secret parameter is deliberately omitted."
             (expand-file-name directory)))
       (error nil))))
 
+(declare-function xdg-user-dir "xdg" (name))
+
+(defun km-pass--xdg-user-directory (name)
+  "Return GNU/Linux XDG user directory NAME, if configured."
+  (when (and (eq system-type 'gnu/linux)
+             (require 'xdg nil t))
+    (ignore-errors (xdg-user-dir name))))
+
+(defun km-pass--default-screenshot-directories ()
+  "Return platform-appropriate screenshot directory candidates."
+  (pcase system-type
+    ('darwin
+     (list (km-pass--macos-screenshot-directory)
+           "~/Desktop"))
+    ('gnu/linux
+     (let ((pictures (km-pass--xdg-user-directory "PICTURES"))
+           (desktop (km-pass--xdg-user-directory "DESKTOP")))
+       (list (and pictures (expand-file-name "Screenshots" pictures))
+             pictures
+             desktop
+             "~/Pictures/Screenshots"
+             "~/Pictures"
+             "~/Desktop")))
+    (_ '("~/Pictures/Screenshots" "~/Pictures" "~/Desktop"))))
+
 (defun km-pass--screenshot-directories ()
   "Return existing directories searched for screenshots."
   (seq-filter
@@ -1069,11 +1101,7 @@ Return a plist.  The secret parameter is deliberately omitted."
    (delete-dups
     (mapcar #'expand-file-name
             (or km-pass-screenshot-directories
-                (delq nil
-                      (list (km-pass--macos-screenshot-directory)
-                            (and (fboundp 'xdg-user-dir)
-                                 (ignore-errors (xdg-user-dir "DESKTOP")))
-                            "~/Desktop")))))))
+                (delq nil (km-pass--default-screenshot-directories)))))))
 
 (defun km-pass--image-file-p (file)
   "Return non-nil when FILE has a configured image extension."
