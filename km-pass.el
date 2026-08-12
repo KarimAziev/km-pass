@@ -1,726 +1,1495 @@
-;;; km-pass.el --- Extra commands for managing password store (pass) entries -*- lexical-binding: t; -*-
+;;; km-pass.el --- A modern interface for pass -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2023 Karim Aziiev <karim.aziiev@gmail.com>
+;; Copyright (C) 2023-2026 Karim Aziiev <karim.aziiev@gmail.com>
 
 ;; Author: Karim Aziiev <karim.aziiev@gmail.com>
 ;; URL: https://github.com/KarimAziev/km-pass
-;; Version: 0.1.0
-;; Keywords: tools
-;; Package-Requires: ((emacs "28.1") (transient "0.4.3") (password-store "1.7.4") (password-store-otp "0.1.5") (pass "2.0"))
+;; Version: 0.2.0
+;; Keywords: tools, pass, password, otp
+;; Package-Requires: ((emacs "28.1") (transient "0.4.3"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is NOT part of GNU Emacs.
 
-;; This program is free software; you can redistribute it and/or modify
+;; This program is free software: you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
-;; the Free Software Foundation; either version 3, or (at your option)
-;; any later version.
-;;
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
 ;; This program is distributed in the hope that it will be useful,
 ;; but WITHOUT ANY WARRANTY; without even the implied warranty of
 ;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 ;; GNU General Public License for more details.
-;;
-;; You should have received a copy of the GNU General Public License
-;; along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
-;; This package provides additional commands for managing password store (pass)
-;; entries in Emacs.
-
-;; It includes commands for copying passwords, usernames, OTP
-;; tokens, and other fields, as well as generating, renaming, and deleting
-;; entries.
-
-;; The package also supports appending OTP tokens from images and URIs,
-;; and includes a transient menu for easy access to these commands.
-
-;;; Main commands
-
-;; M-x `km-pass-transient' - A transient menu for managing password store (pass) entries
-;; M-x `km-pass-mode-transient' - A transient menu for `pass-mode'.
-
-
-;;; Customization
-
-;; `km-pass-entry-actions'
-
-;; `km-pass-preview-file-extensions'
-
-;; `km-pass-url-fields'
-
-;; `km-pass-user-fields'
+;; km-pass is an opinionated Emacs interface for the standard Unix password
+;; manager.  It invokes the `pass' and `pass-otp' command-line tools directly;
+;; it does not depend on the password-store.el, password-store-otp.el, or
+;; pass.el Emacs packages.
+;;
+;; The main entry point, `km-pass', opens an entry browser.  The command
+;; `km-pass-transient' provides the same operations from anywhere.  OTP setup
+;; is optimized for a screenshot workflow: recent images are shown through
+;; completion with a live preview and the selected QR code is imported into an
+;; entry chosen before the image prompt.
 
 ;;; Code:
 
-
-
+(require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
+(require 'tabulated-list)
 (require 'transient)
-(require 'password-store)
-(require 'password-store-otp)
-(require 'pass)
-(require 'auth-source-pass)
+(require 'url-parse)
+(require 'url-util)
 
-(defcustom km-pass-user-fields '("login" "user" "username" "email")
-  "List of user field names for password entries.
+(defgroup km-pass nil
+  "A modern Emacs interface for the standard Unix password manager."
+  :group 'tools
+  :prefix "km-pass-")
 
-A list of field names to search for user identification information within a
-password entry. The default field names are \"login\", \"user\", \"username\",
-and \"email\".
-
-Each element in the list is a string that specifies a field name to be searched
-for within the password entry data. The functions `km-pass-copy-username' and
-`km-pass-get-user' use this list to determine which fields to check when looking
-for a username or user identification.
-
-To customize the list, add or remove strings corresponding to the field names
-that should be considered as containing user identification information. The
-order of the strings in the list determines the priority of the fields during
-the search."
-  :group 'km-pass
-  :type '(repeat (string :tag "Field name")))
-
-(defcustom km-pass-url-fields '("url" "site" "location")
-  "List of field names to search for URLs in password entries.
-
-A list of field names to search for URLs within password entries. The default
-field names are \"url\", \"site\", and \"location\".
-
-Each element in the list should be a string representing a key within a password
-entry that may contain a URL. These fields are used when attempting to extract a
-URL associated with a password entry."
-  :group 'km-pass
-  :type '(repeat (string :tag "Field name")))
-
-(defcustom km-pass-preview-file-extensions '("png" "jpg" "jpeg")
-  "List of file extensions to be previewed as images when reading OTP image file.
-
-Each element in the list should be a string representing a file
-extension that corresponds to an image format.
-
-This list is used to determine which files can be displayed in a temporary
-buffer for preview purposes."
-  :group 'km-pass
-  :type 'boolean)
-
-
-(defcustom km-pass-entry-actions '((?c "Copy password" km-pass-copy-password
-                                       :if km-pass-has-secret-p)
-                                   (?o "Copy Otp" password-store-otp-token-copy
-                                       :if
-                                       km-pass-has-otp-auth-p)
-                                   (?a "Add Otp from image"
-                                       km-pass-append-otp-from-image
-                                       :if-not km-pass-has-otp-auth-p)
-                                   (?u "Copy user name" km-pass-copy-username
-                                       :if km-pass-has-username-p)
-                                   (?w "Copy other field value"
-                                       km-pass-copy-entry-field)
-                                   (?e "Edit" password-store-edit)
-                                   (?D "Delete" km-pass-delete-action)
-                                   (?r "Rename" km-pass-rename-action)
-                                   (?g "Generate" km-pass-generate-action))
-  "Actions for password-store entries with conditional display.
-
-A list of actions that can be performed on password-store entries. Each action
-is a list with the following elements:
-
-1. A character, which is the key to trigger the action.
-2. A string, which is the description of the action.
-3. A function or a symbol that will be called when the action is triggered.
-4. An optional property list that can contain `:if' or `:if-not' followed by a
-function or a symbol. The action will only be available if the specified
-condition is met.
-
-The default actions include copying the password, OTP token, username, other
-field values, editing, deleting, adding, renaming, and generating new passwords
-for entries.
-
-Each action's availability can be conditionally determined by the presence of
-certain fields in the entry, such as a secret, OTP, or username.
-
-To use an action, invoke the function that handles the execution of actions on
-password-store entries, passing the desired entry as an argument. The function
-will present a list of available actions based on the conditions specified in
-the property list. Selecting an action will execute the associated function or
-symbol."
-  :type `(repeat
-          (list
-           (character
-            :tag "Key"
-            :value ?x)
-           (string :tag "Description" "Description")
-           (choice
-            (function :tag "Function")
-            (symbol :tag "Symbol"))
-           (repeat
-            :tag "If"
-            :inline t
-            (list
-             :inline t
-             (radio
-              (const
-               :format "%v %d"
-               :tag ":if"
-               :doc "Enable if predicate returns non-nil."
-               :if)
-              (const
-               :format "%v %d"
-               :tag ":if-not"
-               :doc "Enable if predicate returns nil."
-               :if-not)
-              (symbol :tag "other"))
-             (choice
-              (function :tag "Function")
-              (symbol :tag "Symbol")
-              (sexp :tag "Sexp"))))))
+(defcustom km-pass-program "pass"
+  "The pass executable used by `km-pass'."
+  :type 'string
   :group 'km-pass)
 
-;;;###autoload
-(defun km-pass-add-entry (key)
-  "Ask for a new key based on KEY, then edit it."
-  (interactive)
-  (let ((new-key (read-string "Entry: " key)))
-    (password-store-edit new-key)))
+(defcustom km-pass-zbarimg-program "zbarimg"
+  "The zbarimg executable used to decode OTP QR images."
+  :type 'string
+  :group 'km-pass)
 
-(defun km-pass-generate-action (key)
-  "Ask for a new key based on KEY, then generate an entry and password for it.
+(defcustom km-pass-store-directory nil
+  "Password-store directory, or nil to discover it automatically.
 
-Default PASSWORD-LENGTH is ‘password-store-password-length’."
-  (let ((new-key (read-string "Generate password for new key: " key)))
-    (password-store-generate new-key)
-    (password-store-edit new-key)))
+When nil, use PASSWORD_STORE_DIR and then ~/.password-store."
+  :type '(choice (const :tag "Discover automatically" nil)
+                 directory)
+  :group 'km-pass)
 
-(defun km-pass-delete-action (key)
-  "Delete entry for KEY."
-  (when (yes-or-no-p (format "Really delete the entry `%s'?" key))
-    (password-store-remove key)))
+(defcustom km-pass-user-fields '("login" "user" "username" "email")
+  "Field names considered usernames, in priority order."
+  :type '(repeat (string :tag "Field name"))
+  :group 'km-pass)
 
-(defun km-pass-rename-action (key)
-  "Prompt for a new name and rename the password entry KEY to NEW-NAME.
+(defcustom km-pass-url-fields '("url" "website" "site" "location")
+  "Field names considered URLs, in priority order."
+  :type '(repeat (string :tag "Field name"))
+  :group 'km-pass)
 
-Argument KEY is the name of the password entry to be renamed."
-  (let ((new-name (read-string (format "Rename `%s' to: " key) key)))
-    (password-store-rename key new-name)))
+(defcustom km-pass-password-length 32
+  "Default length for generated passwords."
+  :type 'integer
+  :group 'km-pass)
 
-(defun km-pass--password-action (key)
-  "Add password for KEY to kill ring."
-  (password-store-copy key))
+(defcustom km-pass-clipboard-timeout 45
+  "Seconds before `km-pass' clears a copied sensitive value.
 
-(defmacro km-pass--with-otp-error (&rest body)
-  "Handle OTP errors in BODY, rephrase missing `pass-otp' extension message.
+Set this to nil or zero to disable automatic clearing."
+  :type '(choice (const :tag "Do not clear automatically" nil)
+          (integer :tag "Seconds"))
+  :group 'km-pass)
 
-Remaining arguments BODY are forms that are evaluated with error handling for
-OTP-related errors."
-  (declare
-   (indent defun))
-  `(condition-case err
-       ,@body
-     (error
-      (let ((error-msg (error-message-string err)))
-       (if (string= error-msg "Error: otp is not in the password store.")
-           (error "Error: pass extension `pass-otp' is not installed")
-         (error error-msg))))))
+(defcustom km-pass-screenshot-directories nil
+  "Directories searched for recent OTP screenshots.
 
-(defun km-pass--store-otp-add-uri (method entry uri)
-  "Add OTP URI to a password store entry.
+When nil, `km-pass' discovers the macOS screenshot directory and falls back to
+the desktop directory."
+  :type '(repeat directory)
+  :group 'km-pass)
 
-Argument METHOD is a symbol that specifies the method of adding the OTP URI,
-either `append' or `insert'.
+(defcustom km-pass-screenshot-file-extensions
+  '("png" "jpg" "jpeg" "webp")
+  "Image extensions offered by screenshot completion."
+  :type '(repeat (string :tag "Extension"))
+  :group 'km-pass)
 
-Argument ENTRY is a string representing the name of the password store entry to
-which the OTP URI will be added.
+(defcustom km-pass-screenshot-max-age (* 7 24 60 60)
+  "Maximum age in seconds for images offered as recent screenshots.
 
-Argument URI is a string containing the OTP uri to be added to the password
-store entry."
-  (unless (memq method '(append insert))
-    (error (format "Unrecognized method %s" method)))
-  (km-pass--with-otp-error
-    (password-store--run "otp" "--help"))  ;; make sure otp extension is installed.
-  (message "%s" (shell-command-to-string (format "echo %s | %s otp %s -f %s"
-                                                 (shell-quote-argument uri)
-                                                 password-store-executable
-                                                 method
-                                                 (shell-quote-argument entry)))))
+Set this to nil to include images regardless of age."
+  :type '(choice (const :tag "No age limit" nil)
+                 (integer :tag "Seconds"))
+  :group 'km-pass)
 
+(defcustom km-pass-imported-screenshot-action 'ask
+  "What to do with a screenshot after a successful OTP import."
+  :type '(choice (const :tag "Keep it" keep)
+                 (const :tag "Ask after import" ask)
+                 (const :tag "Move it to Trash" trash)
+                 (const :tag "Delete it permanently" delete))
+  :group 'km-pass)
 
+(defcustom km-pass-preview-delay 0.12
+  "Idle delay in seconds before previewing a completion candidate."
+  :type 'number
+  :group 'km-pass)
 
+(defcustom km-pass-copy-otp-after-import nil
+  "Whether to offer to copy the current OTP after an import."
+  :type 'boolean
+  :group 'km-pass)
 
-(defun km-pass--completing-read (&optional require-match)
-  "Prompt user to select a password entry with optional match requirement.
+(defcustom km-pass-entry-template
+  "\nuser: \nurl: \nnotes: \n"
+  "Text inserted after the password when creating an entry manually."
+  :type 'string
+  :group 'km-pass)
 
-Optional argument REQUIRE-MATCH determines whether the user must select an
-existing entry. If non-nil, the user is not allowed to exit unless the input
-matches one of the entries in the completion list."
-  (completing-read "Password entry: " (password-store-list) nil require-match))
+(defvar km-pass-entry-history nil)
+(defvar km-pass-screenshot-history nil)
+(defvar-local km-pass-current-entry nil
+  "The entry owned by the current dedicated `km-pass' buffer.")
 
-;;;###autoload
-(defun km-pass-append-otp (entry otp-uri)
-  "Append OTP URI to a password entry.
+(defun km-pass--clear-obsolete-entry-state ()
+  "Remove sticky entry state left by earlier `km-pass' 0.2 builds."
+  (dolist (symbol '(km-pass--transient-entry
+                    km-pass-view-entry-name
+                    km-pass-edit-entry-name))
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (local-variable-p symbol)
+          (kill-local-variable symbol))))
+    (when (boundp symbol)
+      (makunbound symbol)))
+  (dolist (function '(km-pass-select-entry
+                      km-pass-clear-selected-entry))
+    (when (fboundp function)
+      (fmakunbound function))))
 
-Argument ENTRY is the name of the password store entry to which the OTP URI will
-be appended.
+(km-pass--clear-obsolete-entry-state)
 
-Argument OTP-URI is the URI containing the OTP token information to append to
-the password store entry."
-  (interactive (list (km-pass--completing-read)
-                     (read-passwd "OTP URI: " t)))
-  (km-pass--store-otp-add-uri 'append entry otp-uri))
+(defun km-pass--entry-header-line ()
+  "Return a header line displaying `km-pass-current-entry'."
+  (concat
+   " "
+   (propertize "km-pass" 'face 'font-lock-keyword-face)
+   " — "
+   (propertize (or km-pass-current-entry "no entry") 'face 'bold)
+   (if (derived-mode-p 'km-pass-edit-mode)
+       "   C-c C-c saves; C-c C-k cancels"
+     "")))
+(defvar km-pass--clipboard-cell nil)
+(defvar km-pass--clipboard-value nil)
+(defvar km-pass--clipboard-timer nil)
+(defvar km-pass--preview-timer nil)
+(defvar km-pass--preview-buffer-name "*km-pass image preview*")
 
+(cl-defstruct (km-pass-process-result
+               (:constructor km-pass-process-result-create))
+  "The result of an external km-pass process."
+  status stdout stderr)
 
-(defun km-pass--minibuffer-get-metadata ()
-  "Return completion metadata for the current minibuffer input."
-  (completion-metadata
-   (buffer-substring-no-properties
-    (minibuffer-prompt-end)
-    (max (minibuffer-prompt-end)
-         (point)))
-   minibuffer-completion-table
-   minibuffer-completion-predicate))
+(cl-defstruct (km-pass-entry-data
+               (:constructor km-pass-entry-data-create))
+  "Parsed plaintext data for one password-store entry."
+  secret fields lines otp-uris)
 
-(defun km-pass--minibuffer-ivy-selected-cand ()
-  "Return a cons cell with completion category and the current candidate."
-  (when (and (memq 'ivy--queue-exhibit post-command-hook)
-             (boundp 'ivy-text)
-             (boundp 'ivy--length)
-             (boundp 'ivy-last)
-             (fboundp 'ivy--expand-file-name)
-             (fboundp 'ivy-state-current))
-    (cons
-     (completion-metadata-get (ignore-errors (km-pass--minibuffer-get-metadata))
-                              'category)
-     (ivy--expand-file-name
-      (if (and (> ivy--length 0)
-               (stringp (ivy-state-current ivy-last)))
-          (ivy-state-current ivy-last)
-        ivy-text)))))
+(defun km-pass--store-directory ()
+  "Return the expanded password-store directory."
+  (file-name-as-directory
+   (expand-file-name
+    (or km-pass-store-directory
+        (getenv "PASSWORD_STORE_DIR")
+        "~/.password-store"))))
 
-(defun km-pass--minibuffer-get-default-candidates ()
-  "Return a list of default completion candidates from the minibuffer."
-  (when (minibufferp)
-    (let* ((all (completion-all-completions
-                 (minibuffer-contents)
-                 minibuffer-completion-table
-                 minibuffer-completion-predicate
-                 (max 0 (- (point)
-                           (minibuffer-prompt-end)))))
-           (last (last all)))
-      (when last (setcdr last nil))
-      (cons
-       (completion-metadata-get (km-pass--minibuffer-get-metadata) 'category)
-       all))))
+(defun km-pass--program-candidates (program)
+  "Return plausible executable paths for PROGRAM."
+  (delete-dups
+   (delq nil
+         (list program
+               (executable-find program)
+               (and (eq system-type 'darwin)
+                    (expand-file-name program "/opt/homebrew/bin/"))
+               (and (eq system-type 'darwin)
+                    (expand-file-name program "/usr/local/bin/"))))))
 
-(defun km-pass--get-minibuffer-get-default-completion ()
-  "Target the top completion candidate in the minibuffer.
-Return the category metadatum as the type of the target."
-  (when (and (minibufferp) minibuffer-completion-table)
-    (pcase-let* ((`(,category . ,candidates)
-                  (km-pass--minibuffer-get-default-candidates))
-                 (contents (minibuffer-contents))
-                 (top (if (test-completion contents
-                                           minibuffer-completion-table
-                                           minibuffer-completion-predicate)
-                          contents
-                        (let ((completions (completion-all-sorted-completions)))
-                          (if (null completions)
-                              contents
-                            (concat
-                             (substring contents
-                                        0 (or (cdr (last completions)) 0))
-                             (car completions)))))))
-      (cons category (or (car (member top candidates)) top)))))
+(defun km-pass--resolve-program (program &optional purpose)
+  "Resolve PROGRAM to an executable or signal a useful error.
 
-(defvar km-pass--minibuffer-targets-finders
-  '(km-pass--minibuffer-ivy-selected-cand
-    km-pass--vertico-selected
-    km-pass--get-minibuffer-get-default-completion)
-  "List of functions to find targets in the minibuffer.")
+PURPOSE is a human-readable description used in the error message."
+  (or (seq-find (lambda (candidate)
+                  (and candidate
+                       (or (and (file-name-absolute-p candidate)
+                                (file-executable-p candidate))
+                           (executable-find candidate))))
+                (km-pass--program-candidates program))
+      (user-error
+       (concat "Cannot find %s%s.  Customize `%s'%s")
+       program
+       (if purpose (format " (%s)" purpose) "")
+       (if (equal program km-pass-zbarimg-program)
+           'km-pass-zbarimg-program
+         'km-pass-program)
+       (if (and (eq system-type 'darwin)
+                (equal program km-pass-zbarimg-program))
+           "; with Homebrew, install it using `brew install zbar'"
+         ""))))
 
-(declare-function vertico--candidate "ext:vertico")
-(declare-function vertico--update "ext:vertico")
+(defun km-pass--call (program args &optional input)
+  "Run PROGRAM with ARGS and optional standard INPUT.
 
-(defun km-pass--vertico-selected ()
-  "Target the currently selected item in Vertico.
-Return the category metadatum as the type of the target."
-  (when (bound-and-true-p vertico--input)
-    (vertico--update)
-    (cons (completion-metadata-get (km-pass--minibuffer-get-metadata) 'category)
-          (vertico--candidate))))
+Return a `km-pass-process-result'.  PROGRAM is resolved before execution.
+No shell is involved."
+  (let ((stdout-buffer (generate-new-buffer " *km-pass stdout*"))
+        (stderr-buffer (generate-new-buffer " *km-pass stderr*"))
+        process)
+    (unwind-protect
+        (progn
+          (setq process
+                (make-process
+                 :name "km-pass-process"
+                 :buffer stdout-buffer
+                 :stderr stderr-buffer
+                 :command (cons (km-pass--resolve-program program) args)
+                 :connection-type 'pipe
+                 :coding 'utf-8-unix
+                 :sentinel #'ignore
+                 :noquery t))
+          (when input
+            (process-send-string process input))
+          (process-send-eof process)
+          (while (process-live-p process)
+            (accept-process-output process 0.1))
+          (km-pass-process-result-create
+           :status (process-exit-status process)
+           :stdout (with-current-buffer stdout-buffer
+                     (buffer-substring-no-properties (point-min) (point-max)))
+           :stderr (with-current-buffer stderr-buffer
+                     (buffer-substring-no-properties (point-min) (point-max)))))
+      (when (and (processp process) (process-live-p process))
+        (delete-process process))
+      (kill-buffer stdout-buffer)
+      (kill-buffer stderr-buffer))))
 
+(defun km-pass--result-output (result)
+  "Return the most useful diagnostic output from RESULT."
+  (km-pass--redact-sensitive-output
+   (string-trim
+    (if (string-empty-p (km-pass-process-result-stderr result))
+        (km-pass-process-result-stdout result)
+      (km-pass-process-result-stderr result)))))
 
-(defun km-pass--minibuffer-get-current-candidate ()
-  "Return cons filename for current completion candidate."
-  (let (target)
-    (run-hook-wrapped
-     'km-pass--minibuffer-targets-finders
-     (lambda (fun)
-       (when-let* ((result (funcall fun)))
-         (when (and (cdr-safe result)
-                    (stringp (cdr-safe result))
-                    (not (string-empty-p (cdr-safe result))))
-           (setq target result)))
-       (and target (minibufferp))))
-    target))
+(defun km-pass--redact-sensitive-output (text)
+  "Redact OTP seeds and URIs from diagnostic TEXT."
+  (let ((redacted
+         (replace-regexp-in-string
+          "otpauth://[^[:space:]]+" "<redacted otpauth URI>" text t t)))
+    (replace-regexp-in-string
+     "\\bsecret=[^&[:space:]]+" "secret=<redacted>" redacted t t)))
 
-(defun km-pass--minibuffer-exit-with-action (action)
-  "Call ACTION with current candidate and exit minibuffer."
-  (pcase-let ((`(,_category . ,current)
-               (km-pass--minibuffer-get-current-candidate)))
-    (progn (run-with-timer 0.1 nil action current)
-           (abort-minibuffers))))
+(defun km-pass--ensure-success (result operation)
+  "Return stdout from RESULT or signal an error describing OPERATION."
+  (if (zerop (km-pass-process-result-status result))
+      (km-pass-process-result-stdout result)
+    (user-error "%s failed%s"
+                operation
+                (let ((output (km-pass--result-output result)))
+                  (if (string-empty-p output) "" (format ": %s" output))))))
 
+(defun km-pass--pass (args &optional input operation)
+  "Run pass with ARGS and optional INPUT.
 
-(defun km-pass--minibuffer-action-no-exit (action)
-  "Call ACTION with minibuffer candidate in its original window."
-  (pcase-let ((`(,_category . ,current)
-               (km-pass--minibuffer-get-current-candidate)))
-    (with-minibuffer-selected-window
-      (funcall action current))))
+OPERATION describes the command in errors."
+  (km-pass--ensure-success
+   (km-pass--call km-pass-program args input)
+   (or operation "pass operation")))
 
-(defun km-pass-preview--otp-image (file)
-  "Display the contents of FILE in a temporary buffer if it exists and is an image.
+(defun km-pass-list-entries ()
+  "Return all password-store entries without decrypting them."
+  (let ((directory (km-pass--store-directory)))
+    (if (not (file-directory-p directory))
+        nil
+      (sort
+       (mapcar
+        (lambda (file)
+          (file-name-sans-extension (file-relative-name file directory)))
+        (directory-files-recursively directory "\\.gpg\\'"))
+       #'string-lessp))))
 
-Argument FILE is the path to the file to be previewed."
-  (when (and file (file-exists-p file)
-             (member (file-name-extension file) km-pass-preview-file-extensions))
-    (let ((buffer (get-buffer-create "*km-pass-preview*")))
-      (letrec ((hook
-                (lambda ()
-                  (remove-hook 'minibuffer-exit-hook hook t)
-                  (when (buffer-live-p buffer)
-                    (kill-buffer buffer)))))
-        (when (active-minibuffer-window)
-          (with-selected-window
-              (active-minibuffer-window)
-            (with-current-buffer (current-buffer)
-              (add-hook 'minibuffer-exit-hook hook 1 t))))
-        (with-current-buffer buffer
-          (with-current-buffer-window buffer
-              (cons 'display-buffer-in-direction
-                    '((window-height . fit-window-to-buffer)))
-              (lambda (window _value)
-                (with-selected-window window
-                  (setq buffer-read-only t)
-                  (let ((inhibit-read-only t))
-                    (unwind-protect
-                        (read-key-sequence "")
-                      (quit-restore-window window 'kill)
-                      (setq unread-command-events
-                            (append (this-single-command-raw-keys)
-                                    unread-command-events))))))
-            (insert-file-contents file)
-            (let ((buffer-file-name file))
-              (ignore-errors
-                (delay-mode-hooks (set-auto-mode)
-                                  (font-lock-ensure))))
-            (setq header-line-format
-                  (abbreviate-file-name file))))))))
+(defun km-pass-entry-exists-p (entry)
+  "Return non-nil when password-store ENTRY exists."
+  (file-exists-p
+   (expand-file-name (concat entry ".gpg") (km-pass--store-directory))))
 
-(defvar km-pass-minibuffer-file-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-j")
-                #'km-pass-minibuffer-preview-file)
-    map))
+(defun km-pass--context-entry ()
+  "Return the entry owned by the current dedicated `km-pass' buffer.
 
-(defun km-pass-minibuffer-preview-file ()
-  "Preview the selected file in the minibuffer without exiting."
-  (interactive)
-  (km-pass--minibuffer-action-no-exit
-   'km-pass-preview--otp-image))
+Ordinary buffers never inherit an entry from an earlier command."
+  (cond
+   ((derived-mode-p 'km-pass-mode)
+    (tabulated-list-get-id))
+   ((local-variable-p 'km-pass-current-entry)
+    km-pass-current-entry)))
 
-(defun km-pass--read-otp-image-file (prompt &optional dir default-filename
-                                            mustmatch initial predicate)
-  "Read a file name with PROMPT, optionally using DIR and DEFAULT-FILENAME.
+(defun km-pass--read-entry (&optional prompt require-match initial force-prompt)
+  "Return an entry from context or prompt with PROMPT.
 
-Argument PROMPT is the string to prompt with.
+When REQUIRE-MATCH is non-nil, only existing entries are accepted.  INITIAL is
+used as the initial minibuffer input for a new entry.  When FORCE-PROMPT or the
+current prefix argument is non-nil, ignore any dedicated-buffer context."
+  (or (and (not force-prompt)
+           (not current-prefix-arg)
+           (km-pass--context-entry))
+      (let ((entry
+             (completing-read (or prompt "Password entry: ")
+                              (km-pass-list-entries)
+                              nil require-match initial
+                              'km-pass-entry-history)))
+        (when (string-empty-p entry)
+          (user-error "Entry name cannot be empty"))
+        entry)))
 
-Optional argument DIR is the directory to start in.
+(defun km-pass--show-entry (entry)
+  "Return decrypted plaintext for ENTRY."
+  (km-pass--pass (list "show" entry) nil
+                 (format "Reading %s" entry)))
 
-Optional argument DEFAULT-FILENAME is the default file name to use.
+(defun km-pass-parse-entry (text)
+  "Parse password-store plaintext TEXT into `km-pass-entry-data'."
+  (let* ((all-lines (split-string text "\n" nil))
+         (secret (or (car all-lines) ""))
+         (lines (cdr all-lines))
+         fields otp-uris)
+    (dolist (line lines)
+      (cond
+       ((string-match-p "\\`[[:space:]]*otpauth://" line)
+        (push (string-trim line) otp-uris))
+       ((string-match "\\`\\([^:\n]+\\):[[:space:]]*\\(.*\\)\\'" line)
+        (let ((name (string-trim (match-string 1 line)))
+              (value (string-trim (match-string 2 line))))
+          (push (cons name value) fields)
+          (when (string-match-p "\\`otpauth://" value)
+            (push value otp-uris))))))
+    (km-pass-entry-data-create
+     :secret secret
+     :fields (nreverse fields)
+     :lines lines
+     :otp-uris (delete-dups (nreverse otp-uris)))))
 
-Optional argument MUSTMATCH specifies whether an existing file must be matched.
+(defun km-pass-read-entry-data (entry)
+  "Read and parse password-store ENTRY."
+  (km-pass-parse-entry (km-pass--show-entry entry)))
 
-Optional argument INITIAL is the initial input.
+(defun km-pass--string-equal-ignore-case (left right)
+  "Return non-nil when strings LEFT and RIGHT are equal ignoring case."
+  (and (stringp left)
+       (stringp right)
+       (string-equal (downcase left) (downcase right))))
 
-Optional argument PREDICATE is a function to filter possible completions."
-  (minibuffer-with-setup-hook
-      (lambda ()
-        (when (minibufferp)
-          (let ((map (make-composed-keymap km-pass-minibuffer-file-map
-                                           (current-local-map))))
-            (use-local-map map))))
-    (read-file-name prompt
-                    dir
-                    default-filename
-                    mustmatch
-                    initial predicate)))
+(defun km-pass--field (data names)
+  "Return the first field in DATA matching one of NAMES."
+  (seq-some
+   (lambda (name)
+     (seq-find (lambda (field)
+                 (km-pass--string-equal-ignore-case name (car field)))
+               (km-pass-entry-data-fields data)))
+   names))
 
-;;;###autoload
-(defun km-pass-append-otp-from-image (entry qr-image-filename)
-  "Append OTP from an image QR-IMAGE-FILENAME to a password ENTRY.
-
-ENTRY is the name of the password store entry to which the OTP will be appended.
-
-QR-IMAGE-FILENAME is the filename of the image containing the QR code to be
-processed.
-
-During minibuffer completion of an image, you can preview it by typing
- \\<km-pass-minibuffer-file-map>\\[km-pass-minibuffer-preview-file]."
-  (interactive (list (password-store--completing-read t)
-                     (km-pass--read-otp-image-file "Screenshot with QR code: ")))
-  (with-temp-buffer
-    (let* ((status
-            (condition-case nil
-                (call-process "zbarimg" nil t nil "-q" "--raw"
-                              qr-image-filename)
-              (error
-               (error "It seems you don't have `zbar-tools' installed"))))
-           (output (buffer-substring (point-min)
-                                     (point-max))))
-      (if (not (and (numberp status)
-                    (zerop status)))
-          (message output)
-        (km-pass-append-otp
-         entry
-         output)
-        (delete-file qr-image-filename)))))
-
-(defun km-pass-has-username-p (entry)
-  "Check if ENTRY has a username field.
-
-Argument ENTRY is the pass entry name or a parsed entry list."
-  (km-pass-get-field entry
-                     km-pass-user-fields t))
-
-(defun km-pass-has-secret-p (entry)
-  "Check if ENTRY has a `secret' field.
-
-Argument ENTRY is the pass entry name or a parsed entry list."
-  (km-pass-get-field entry
-                     'secret t))
-
-(defun km-pass-has-url-p (entry)
-  "Check if ENTRY contain a URL field.
-
-Argument ENTRY is the pass entry name or a parsed entry list."
-  (km-pass-get-field entry
-                     km-pass-url-fields t))
-
-
-(defun km-pass-kill-new (value &optional prompt)
-  "Copy VALUE to the clipboard and optionally display PROMPT.
-
-Argument VALUE is the string to be added to the kill ring.
-
-Optional argument PROMPT is the message displayed after copying, if provided."
-  (if (not value)
-      (message  "Couldn't copy %s" (or prompt ""))
-    (kill-new value)
-    (message  "Copied %s" (or prompt "")))
-  value)
-
-
-;;;###autoload
 (defun km-pass-get-field (entry fields &optional noerror)
-  "Extract specified FIELDS from a pass ENTRY.
+  "Return the first of FIELDS found in ENTRY.
 
-Argument ENTRY is the pass entry name or a parsed entry list.
+FIELDS may be one name or a list of names.  When NOERROR is non-nil, return nil
+instead of signaling when the entry or field cannot be read."
+  (condition-case err
+      (let* ((data (if (km-pass-entry-data-p entry)
+                       entry
+                     (km-pass-read-entry-data entry)))
+             (names (if (listp fields) fields (list fields))))
+        (if (memq 'secret names)
+            (km-pass-entry-data-secret data)
+          (cdr (km-pass--field data names))))
+    (error
+     (unless noerror
+       (signal (car err) (cdr err))))))
 
-Arguments FIELDS is a list of field names or a single field name to search for
-in the pass entry.
-
-Optional argument NOERROR, when non-nil, prevents the function from signaling an
-error if the ENTRY is not found."
-  (setq fields (if (proper-list-p fields)
-                   fields
-                 (list fields)))
-  (if-let* ((data (if (listp entry)
-                     entry
-                   (auth-source-pass-parse-entry entry))))
-      (let ((key)
-            (found))
-        (while (and
-                (not found)
-                (consp fields)
-                (progn
-                  (setq key
-                        (pop fields))
-                  (let ((it
-                         (assoc key data)))
-                    (or (not it)
-                        (setq found
-                              (cdr it))
-                        nil)))))
-        found)
-    (unless noerror
-      (error "Couldn't find entry: %s" entry))))
-
-
-;;;###autoload
-(defun km-pass-get-user (entry)
-  "Retrieve user identification from a password entry.
-
-Argument ENTRY is a string representing the password entry name."
-  (km-pass-get-field entry km-pass-user-fields t))
-
-;;;###autoload
 (defun km-pass-get-secret (entry)
-  "Retrieve the `secret' field from a password entry.
+  "Return the password from ENTRY."
+  (km-pass-entry-data-secret (km-pass-read-entry-data entry)))
 
-Argument ENTRY is the name of the pass entry from which to retrieve the secret."
-  (km-pass-get-field entry 'secret t))
+(defun km-pass-get-user (entry)
+  "Return the preferred username field from ENTRY."
+  (cdr (km-pass--field (km-pass-read-entry-data entry) km-pass-user-fields)))
 
+(defun km-pass--cancel-clipboard-timer ()
+  "Cancel the active `km-pass' clipboard timer."
+  (when (timerp km-pass--clipboard-timer)
+    (cancel-timer km-pass--clipboard-timer))
+  (setq km-pass--clipboard-timer nil))
 
-(defun km-pass-can-decrypt-without-prompt (file)
-  "Check if FILE can be decrypted without prompting for a passphrase."
-  (let ((process-connection-type nil))
-    (with-temp-buffer
-      (let ((exit-code (call-process "gpg" nil (current-buffer) nil
-                                     "--quiet" "--batch" "--yes" "--no-tty"
-                                     "--decrypt" (expand-file-name file))))
-        (and (zerop exit-code)
-             (not (string-match-p "failed" (buffer-string))))))))
+(defun km-pass-clear-clipboard ()
+  "Clear the sensitive `kill-ring' value most recently copied by `km-pass'."
+  (interactive)
+  (km-pass--cancel-clipboard-timer)
+  (when (and (consp km-pass--clipboard-cell)
+             (equal (car km-pass--clipboard-cell) km-pass--clipboard-value))
+    (setcar km-pass--clipboard-cell "")
+    (when (eq kill-ring-yank-pointer km-pass--clipboard-cell)
+      (kill-new "")))
+  (setq km-pass--clipboard-cell nil
+        km-pass--clipboard-value nil))
 
+(defun km-pass--copy-sensitive (value description)
+  "Copy sensitive VALUE and arrange to clear it.
 
-(defun km-pass--entry-to-file (entry)
-  "Return file name corresponding to ENTRY."
-  (let ((file entry)
-        (ext (if (equal (file-name-extension entry) "gpg")
-                 ""
-               ".gpg")))
-    (unless (file-name-absolute-p file)
-      (setq file (expand-file-name file (password-store-dir))))
-    (concat file ext)))
-
-(defun km-pass-has-otp-auth-p (entry)
-  "Check if ENTRY has OTP authentication data.
-
-Argument ENTRY is the name of the pass entry to check for OTP authentication."
-  (let ((file (km-pass--entry-to-file entry)))
-    (when (and (file-exists-p file)
-               (km-pass-can-decrypt-without-prompt file))
-      (with-temp-buffer (insert-file-contents file)
-                        (save-excursion
-                          (goto-char (point-min))
-                          (search-forward "otpauth://" nil t 1))))))
-
-;;;###autoload
-(defun km-pass-act (entry)
-  "Execute an action on a password-store entry.
-
-Argument ENTRY is the password entry to act upon."
-  (interactive (list (completing-read "Password entry: " (password-store-list)
-                                      nil)))
-  (let* ((filtered-actions (seq-filter
-                            (pcase-lambda (`(,_k ,_descr ,_action . ,plist))
-                              (let ((if-pred (plist-get
-                                              plist :if))
-                                    (if-not-pred
-                                     (plist-get plist
-                                                :if-not)))
-                                (and
-                                 (or (not if-pred)
-                                     (funcall
-                                      if-pred
-                                      entry))
-                                 (or (not if-not-pred)
-                                     (not (funcall
-                                           if-not-pred
-                                           entry))))))
-                            km-pass-entry-actions))
-         (choice (read-multiple-choice
-                  (format "Action for %s" entry)
-                  filtered-actions))
-         (action (caddr choice)))
-    (funcall action entry)))
-
-;;;###autoload
-(defun km-pass-copy-entry-field (entry)
-  "Copy a field value from a specified password entry.
-
-Argument ENTRY is the name of the password entry to copy the field from."
-  (interactive (list (km-pass--completing-read t)))
-  (let* ((alist (mapcar (pcase-lambda (`(,k . ,v))
-                          (cons (format "%s" k) v))
-                        (auth-source-pass-parse-entry entry)))
-         (field (completing-read "Copy from entry"
-                                 (mapcar #'car alist)))
-         (value (cdr (assoc-string field alist))))
-    (km-pass-kill-new value field)
-    value))
-
-;;;###autoload
-(defun km-pass-copy-username (entry)
-  "Copy the username associated with ENTRY to the kill ring.
-
-Argument ENTRY is the name of the password entry to copy the username from."
-  (interactive
-   (list
-    (km-pass--completing-read t)))
-  (if-let* ((user
-             (km-pass-get-field entry
-                                km-pass-user-fields)))
-      (progn
-        (password-store-clear)
-        (km-pass-kill-new user entry))
-    (error "Username not found")))
+DESCRIPTION is safe text describing the value; it must not contain VALUE."
+  (unless (and (stringp value) (not (string-empty-p value)))
+    (user-error "No %s found" description))
+  (km-pass-clear-clipboard)
+  (kill-new value)
+  (setq km-pass--clipboard-cell kill-ring-yank-pointer
+        km-pass--clipboard-value value)
+  (when (and (numberp km-pass-clipboard-timeout)
+             (> km-pass-clipboard-timeout 0))
+    (setq km-pass--clipboard-timer
+          (run-at-time km-pass-clipboard-timeout nil
+                       #'km-pass-clear-clipboard)))
+  (message "Copied %s%s"
+           description
+           (if (and (numberp km-pass-clipboard-timeout)
+                    (> km-pass-clipboard-timeout 0))
+               (format "; clearing in %d seconds" km-pass-clipboard-timeout)
+             ""))
+  value)
 
 ;;;###autoload
 (defun km-pass-copy-password (entry)
-  "Copy the password associated with ENTRY to the kill ring.
+  "Copy the password from ENTRY and clear it automatically."
+  (interactive
+   (list (km-pass--read-entry "Copy password from: " t nil
+                              current-prefix-arg)))
+  (km-pass--copy-sensitive (km-pass-get-secret entry)
+                           (format "password for %s" entry)))
 
-Argument ENTRY is the name of the password entry to copy the username from."
+;;;###autoload
+(defun km-pass-copy-username (entry)
+  "Copy the preferred username from ENTRY and clear it automatically."
+  (interactive
+   (list (km-pass--read-entry "Copy username from: " t nil
+                              current-prefix-arg)))
+  (let* ((data (km-pass-read-entry-data entry))
+         (field (km-pass--field data km-pass-user-fields)))
+    (km-pass--copy-sensitive (cdr field)
+                             (format "%s for %s"
+                                     (or (car field) "username") entry))))
+
+;;;###autoload
+(defun km-pass-copy-entry-field (entry &optional field)
+  "Copy FIELD from ENTRY and clear it automatically."
+  (interactive
+   (list (km-pass--read-entry "Copy field from: " t nil
+                              current-prefix-arg)))
+  (let* ((data (km-pass-read-entry-data entry))
+         (fields (km-pass-entry-data-fields data))
+         (field-name
+          (or field
+              (completing-read "Field: " (mapcar #'car fields) nil t)))
+         (pair (seq-find (lambda (candidate)
+                           (km-pass--string-equal-ignore-case
+                            field-name (car candidate)))
+                         fields)))
+    (km-pass--copy-sensitive (cdr pair)
+                             (format "%s for %s" field-name entry))))
+
+(defalias 'km-pass-copy-field #'km-pass-copy-entry-field)
+
+;;;###autoload
+(defun km-pass-browse-url (entry)
+  "Open the preferred URL from ENTRY."
+  (interactive
+   (list (km-pass--read-entry "Browse URL from: " t nil
+                              current-prefix-arg)))
+  (let* ((data (km-pass-read-entry-data entry))
+         (field (km-pass--field data km-pass-url-fields)))
+    (unless field
+      (user-error "No URL field found in %s" entry))
+    (browse-url (cdr field))))
+
+;;; Entry creation and management
+
+(defvar-local km-pass-edit-new-entry-p nil)
+
+(defvar km-pass-edit-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map text-mode-map)
+    (define-key map (kbd "C-c C-c") #'km-pass-edit-save)
+    (define-key map (kbd "C-c C-k") #'km-pass-edit-cancel)
+    map)
+  "Keymap for `km-pass-edit-mode'.")
+
+(define-derived-mode km-pass-edit-mode text-mode "km-pass Edit"
+  "Major mode for editing a password-store entry in memory.
+
+Use \[km-pass-edit-save] to send the contents to pass and
+\[km-pass-edit-cancel] to discard them."
+  (setq-local backup-inhibited t)
+  (setq-local auto-save-default nil)
+  (setq-local create-lockfiles nil)
+  (setq-local buffer-offer-save nil)
+  (setq-local save-place-mode nil)
+  (auto-save-mode -1)
+  (setq-local header-line-format '(:eval (km-pass--entry-header-line))))
+
+(defun km-pass--edit-buffer-name (entry)
+  "Return a secure editing buffer name for ENTRY."
+  (format "*km-pass edit: %s*" entry))
+
+;;;###autoload
+(defun km-pass-edit (entry)
+  "Edit existing password-store ENTRY in a non-file buffer."
+  (interactive
+   (list (km-pass--read-entry "Edit entry: " t nil current-prefix-arg)))
+  (let ((plaintext (km-pass--show-entry entry))
+        (buffer (get-buffer-create (km-pass--edit-buffer-name entry))))
+    (pop-to-buffer buffer)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert plaintext)
+      (unless (bolp)
+        (insert "\n")))
+    (km-pass-edit-mode)
+    (setq-local km-pass-current-entry entry
+                km-pass-edit-new-entry-p nil)
+    (set-buffer-modified-p nil)
+    (goto-char (point-min))))
+
+;;;###autoload
+(defun km-pass-new (entry)
+  "Create a new password-store ENTRY in a secure edit buffer."
   (interactive
    (list
-    (km-pass--completing-read t)))
-  (km-pass-kill-new (km-pass-get-secret entry) entry))
+    (completing-read "New entry: " (km-pass-list-entries)
+                     nil nil nil 'km-pass-entry-history)))
+  (when (string-empty-p entry)
+    (user-error "Entry name cannot be empty"))
+  (when (km-pass-entry-exists-p entry)
+    (user-error "Entry already exists: %s" entry))
+  (let ((buffer (get-buffer-create (km-pass--edit-buffer-name entry))))
+    (pop-to-buffer buffer)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert km-pass-entry-template))
+    (km-pass-edit-mode)
+    (setq-local km-pass-current-entry entry
+                km-pass-edit-new-entry-p t)
+    (set-buffer-modified-p t)
+    (goto-char (point-min))
+    (message "Enter the password on the first line; C-c C-c saves")))
 
+(defun km-pass-edit-save ()
+  "Save the current `km-pass-edit-mode' buffer through pass."
+  (interactive)
+  (unless (derived-mode-p 'km-pass-edit-mode)
+    (user-error "Not editing a km-pass entry"))
+  (let ((entry km-pass-current-entry)
+        (contents (buffer-substring-no-properties (point-min) (point-max))))
+    (when (string-empty-p (car (split-string contents "\n" nil)))
+      (unless (yes-or-no-p "The password line is empty.  Save anyway? ")
+        (user-error "Save cancelled")))
+    (km-pass--pass (list "insert" "--multiline" "--force" entry)
+                   contents
+                   (format "Saving %s" entry))
+    (set-buffer-modified-p nil)
+    (let ((buffer (current-buffer)))
+      (km-pass-refresh-open-browsers entry)
+      (kill-buffer buffer))
+    (message "Saved %s" entry)))
 
-;;;###autoload (autoload 'km-pass-mode-transient "km-pass" nil t)
-(transient-define-prefix km-pass-mode-transient ()
-  "A transient menu for `pass-mode'."
-  [[("w" "Copy password" pass-copy)
-    ("f" "Copy field" pass-copy-field)
-    ("b" "Copy username" pass-copy-username)
-    ("u" "Copy url" pass-copy-url)
-    ""
-    ("i" "Insert" pass-insert)
-    ("I" "Generate" pass-insert-generated)
-    ("r" "Rename" pass-rename)
-    ("k" "Delete" pass-kill)
-    ("e" "Edit" pass-edit)
-    ("j" "Jump to Entry" pass-goto-entry)
-    ("U" "Browse url" pass-browse-url)
-    ("g" "Update" pass-update-buffer)
-    ("o" "OTP Support" pass-otp-options)
-    ("RET" "View entry" pass-view)]
-   [("n" "Next" pass-next-entry :transient t)
-    ("p" "Previous" pass-prev-entry :transient t)
-    ("M-n" "Next dir" pass-next-directory :transient t)
-    ("M-p" "Previous dir" pass-prev-directory :transient t)]])
+(defun km-pass-edit-cancel ()
+  "Discard the current `km-pass' editing buffer."
+  (interactive)
+  (when (or (not (buffer-modified-p))
+            (yes-or-no-p (format "Discard changes to %s? "
+                                 km-pass-current-entry)))
+    (set-buffer-modified-p nil)
+    (kill-buffer (current-buffer))))
+
+;;;###autoload
+(defun km-pass-generate (entry length &optional no-symbols)
+  "Generate a password of LENGTH for ENTRY.
+
+With optional NO-SYMBOLS, ask pass to avoid symbols."
+  (interactive
+   (list (km-pass--read-entry "Generate password for: " nil nil
+                              current-prefix-arg)
+         (read-number "Password length: " km-pass-password-length)
+         (y-or-n-p "Exclude symbols? ")))
+  (let ((exists (km-pass-entry-exists-p entry)))
+    (when (and exists
+               (not (yes-or-no-p (format "Replace password in %s? " entry))))
+      (user-error "Generation cancelled"))
+    (km-pass--pass
+     (append (list "generate")
+             ;; Preserve usernames, URLs, OTP URIs, and notes when replacing
+             ;; the first line of an existing entry.
+             (when exists (list "--in-place"))
+             (when no-symbols (list "--no-symbols"))
+             (list entry (number-to-string length)))
+     nil (format "Generating password for %s" entry))
+    (km-pass-refresh-open-browsers entry)
+    (message "Generated a %d-character password for %s" length entry)
+    (when (yes-or-no-p "Edit fields for this entry now? ")
+      (km-pass-edit entry))))
+
+(defun km-pass-generate-action (key)
+  "Compatibility wrapper that generates a password for KEY."
+  (km-pass-generate
+   (read-string "Generate password for: " key)
+   km-pass-password-length))
+
+;;;###autoload
+(defun km-pass-rename (entry new-entry)
+  "Rename or move password-store ENTRY to NEW-ENTRY."
+  (interactive
+   (let ((entry (km-pass--read-entry "Rename entry: " t nil
+                                     current-prefix-arg)))
+     (list entry
+           (read-string (format "Rename %s to: " entry) entry))))
+  (when (string-empty-p new-entry)
+    (user-error "New entry name cannot be empty"))
+  (when (equal entry new-entry)
+    (user-error "The entry name did not change"))
+  (when (and (km-pass-entry-exists-p new-entry)
+             (not (yes-or-no-p (format "Replace existing %s? " new-entry))))
+    (user-error "Rename cancelled"))
+  (km-pass--pass (append (list "mv")
+                         (when (km-pass-entry-exists-p new-entry)
+                           (list "--force"))
+                         (list entry new-entry))
+                 nil (format "Renaming %s" entry))
+  (when (and (local-variable-p 'km-pass-current-entry)
+             (equal km-pass-current-entry entry))
+    (setq km-pass-current-entry new-entry)
+    (cond
+     ((derived-mode-p 'km-pass-view-mode)
+      (rename-buffer (format "*km-pass: %s*" new-entry) t)
+      (km-pass--render-entry-view))
+     ((derived-mode-p 'km-pass-edit-mode)
+      (rename-buffer (km-pass--edit-buffer-name new-entry) t))))
+  (km-pass-refresh-open-browsers new-entry)
+  (message "Renamed %s to %s" entry new-entry))
+
+;;;###autoload
+(defun km-pass-delete (entry)
+  "Delete password-store ENTRY after confirmation."
+  (interactive
+   (list (km-pass--read-entry "Delete entry: " t nil current-prefix-arg)))
+  (when (yes-or-no-p (format "Permanently delete %s? " entry))
+    (km-pass--pass (list "rm" "--force" entry)
+                   nil (format "Deleting %s" entry))
+    (km-pass-refresh-open-browsers)
+    (message "Deleted %s" entry)))
+
+;; Compatibility names from km-pass 0.1.
+(defalias 'km-pass-delete-action #'km-pass-delete)
+(defalias 'km-pass-rename-action #'km-pass-rename)
+
+(defun km-pass-add-entry (&optional key)
+  "Create an entry, initially suggesting KEY."
+  (interactive)
+  (km-pass-new
+   (read-string "New entry: " key)))
+
+;;; Entry viewing
+
+(defvar-local km-pass-view-entry-data nil)
+(defvar-local km-pass-view-secret-visible nil)
+(defvar-local km-pass-view-secret-timer nil)
+
+(defvar km-pass-view-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "p") #'km-pass-copy-password)
+    (define-key map (kbd "u") #'km-pass-copy-username)
+    (define-key map (kbd "f") #'km-pass-copy-entry-field)
+    (define-key map (kbd "o") #'km-pass-copy-otp)
+    (define-key map (kbd "b") #'km-pass-browse-url)
+    (define-key map (kbd "v") #'km-pass-view-toggle-secret)
+    (define-key map (kbd "e") #'km-pass-edit)
+    (define-key map (kbd "a") #'km-pass-import-otp-screenshot)
+    (define-key map (kbd ".") #'km-pass-entry-transient)
+    (define-key map (kbd "g") #'km-pass-view-refresh)
+    (define-key map (kbd "q") #'quit-window)
+    map)
+  "Keymap for `km-pass-view-mode'.")
+
+(define-derived-mode km-pass-view-mode special-mode "km-pass View"
+  "Major mode for safely viewing one password-store entry."
+  (setq-local truncate-lines t)
+  (setq-local header-line-format '(:eval (km-pass--entry-header-line))))
+
+(defun km-pass--insert-view-line (label value &optional face)
+  "Insert a view row containing LABEL and VALUE with optional FACE."
+  (insert (propertize (format "%-12s" label) 'face 'font-lock-keyword-face))
+  (insert (if face (propertize value 'face face) value) "\n"))
+
+(defun km-pass--otp-uri-p (value)
+  "Return non-nil when VALUE is an OTP authentication URI."
+  (and (stringp value) (string-match-p "\\`otpauth://" value)))
+
+(defun km-pass--render-entry-view ()
+  "Render the current entry-view buffer."
+  (let ((inhibit-read-only t)
+        (data km-pass-view-entry-data)
+        (entry km-pass-current-entry))
+    (erase-buffer)
+    (insert (propertize entry 'face '(:height 1.3 :weight bold)) "\n\n")
+    (km-pass--insert-view-line
+     "Password"
+     (if km-pass-view-secret-visible
+         (km-pass-entry-data-secret data)
+       (make-string 16 ?•))
+     (when km-pass-view-secret-visible 'warning))
+    (dolist (field (km-pass-entry-data-fields data))
+      (unless (km-pass--otp-uri-p (cdr field))
+        (km-pass--insert-view-line (concat (car field) ":") (cdr field))))
+    (when (km-pass-entry-data-otp-uris data)
+      (km-pass--insert-view-line "OTP" "configured" 'success))
+    (insert "\n"
+            (propertize
+             "p password   u username   f field   o OTP   v reveal   e edit   . actions"
+             'face 'shadow))
+    (goto-char (point-min))))
+
+;;;###autoload
+(defun km-pass-view (entry)
+  "Open a masked view of password-store ENTRY."
+  (interactive
+   (list (km-pass--read-entry "View entry: " t nil current-prefix-arg)))
+  (let ((buffer (get-buffer-create (format "*km-pass: %s*" entry)))
+        (data (km-pass-read-entry-data entry)))
+    (pop-to-buffer buffer)
+    (km-pass-view-mode)
+    (setq-local km-pass-current-entry entry
+                km-pass-view-entry-data data
+                km-pass-view-secret-visible nil)
+    (km-pass--render-entry-view)))
+
+(defun km-pass-view-refresh ()
+  "Refresh the current entry view from pass."
+  (interactive)
+  (unless km-pass-current-entry
+    (user-error "No entry is associated with this buffer"))
+  (setq km-pass-view-entry-data
+        (km-pass-read-entry-data km-pass-current-entry)
+        km-pass-view-secret-visible nil)
+  (km-pass--render-entry-view)
+  (message "Refreshed %s" km-pass-current-entry))
+
+(defun km-pass-view-toggle-secret ()
+  "Reveal the password temporarily, or mask it immediately."
+  (interactive)
+  (when (timerp km-pass-view-secret-timer)
+    (cancel-timer km-pass-view-secret-timer))
+  (setq km-pass-view-secret-visible (not km-pass-view-secret-visible))
+  (km-pass--render-entry-view)
+  (when km-pass-view-secret-visible
+    (let ((buffer (current-buffer)))
+      (setq km-pass-view-secret-timer
+            (run-at-time
+             10 nil
+             (lambda ()
+               (when (buffer-live-p buffer)
+                 (with-current-buffer buffer
+                   (setq km-pass-view-secret-visible nil)
+                   (km-pass--render-entry-view)))))))))
+
+;;; Entry browser
+
+(defvar-local km-pass-filter nil)
+
+(defvar km-pass-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'km-pass-view)
+    (define-key map (kbd "SPC") #'km-pass-entry-transient)
+    (define-key map (kbd ".") #'km-pass-entry-transient)
+    (define-key map (kbd "c") #'km-pass-copy-password)
+    (define-key map (kbd "u") #'km-pass-copy-username)
+    (define-key map (kbd "o") #'km-pass-copy-otp)
+    (define-key map (kbd "f") #'km-pass-copy-entry-field)
+    (define-key map (kbd "b") #'km-pass-browse-url)
+    (define-key map (kbd "a") #'km-pass-import-otp-screenshot)
+    (define-key map (kbd "n") #'km-pass-new)
+    (define-key map (kbd "N") #'km-pass-generate)
+    (define-key map (kbd "e") #'km-pass-edit)
+    (define-key map (kbd "r") #'km-pass-rename)
+    (define-key map (kbd "d") #'km-pass-delete)
+    (define-key map (kbd "/") #'km-pass-filter)
+    (define-key map (kbd "G") #'km-pass-refresh)
+    (define-key map (kbd "?") #'km-pass-transient)
+    (define-key map (kbd "q") #'quit-window)
+    map)
+  "Keymap for `km-pass-mode'.")
+
+(define-derived-mode km-pass-mode tabulated-list-mode "km-pass"
+  "Major mode for browsing password-store entries."
+  (setq tabulated-list-format
+        [("Entry" 34 t)
+         ("Directory" 36 t)
+         ("Modified" 19 t)])
+  (setq tabulated-list-padding 2)
+  (setq tabulated-list-sort-key '("Entry" . nil))
+  (setq tabulated-list-entries #'km-pass--browser-entries)
+  (add-hook 'tabulated-list-revert-hook #'km-pass-refresh nil t)
+  (tabulated-list-init-header))
+
+(defun km-pass--entry-modification-time (entry)
+  "Return the modification time of encrypted ENTRY."
+  (file-attribute-modification-time
+   (file-attributes
+    (expand-file-name (concat entry ".gpg") (km-pass--store-directory)))))
+
+(defun km-pass--browser-entries ()
+  "Return `tabulated-list-entries' for the `km-pass' browser."
+  (let ((filter (and km-pass-filter (regexp-quote km-pass-filter))))
+    (mapcar
+     (lambda (entry)
+       (let ((directory (or (file-name-directory entry) "")))
+         (list entry
+               (vector
+                (file-name-nondirectory entry)
+                (directory-file-name directory)
+                (format-time-string
+                 "%Y-%m-%d %H:%M"
+                 (km-pass--entry-modification-time entry))))))
+     (seq-filter
+      (lambda (entry)
+        (or (not filter)
+            (string-match-p filter entry)))
+      (km-pass-list-entries)))))
+
+;;;###autoload
+(defun km-pass ()
+  "Open the password-store browser."
+  (interactive)
+  (let ((buffer (get-buffer-create "*km-pass*")))
+    (pop-to-buffer buffer)
+    (unless (derived-mode-p 'km-pass-mode)
+      (km-pass-mode))
+    (km-pass-refresh)))
+
+(defun km-pass-refresh (&optional target)
+  "Refresh the `km-pass' browser and optionally select TARGET."
+  (interactive)
+  (unless (derived-mode-p 'km-pass-mode)
+    (user-error "Not in a km-pass browser"))
+  (let ((entry (or target (tabulated-list-get-id))))
+    (tabulated-list-print t)
+    (when entry
+      (km-pass--browser-goto-entry entry))))
+
+(defun km-pass--browser-goto-entry (entry)
+  "Move point to ENTRY in the current `km-pass' browser."
+  (goto-char (point-min))
+  (let (found)
+    (while (and (not found) (not (eobp)))
+      (when (equal (tabulated-list-get-id) entry)
+        (setq found t))
+      (unless found
+        (forward-line 1)))
+    found))
+
+(defun km-pass-refresh-open-browsers (&optional target)
+  "Refresh every open `km-pass' browser and optionally select TARGET."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'km-pass-mode)
+        (km-pass-refresh target)))))
+
+(defun km-pass-filter (filter)
+  "Restrict the current browser to entries containing FILTER.
+
+An empty string clears the filter."
+  (interactive (list (read-string "Filter entries: " km-pass-filter)))
+  (setq km-pass-filter (unless (string-empty-p filter) filter))
+  (km-pass-refresh)
+  (message "%s" (if km-pass-filter
+                     (format "Showing entries matching %s" km-pass-filter)
+                   "Entry filter cleared")))
+
+;;; OTP metadata and operations
+
+(defun km-pass--query-parameters (query)
+  "Parse URL QUERY into an alist without exposing it to another process."
+  (mapcar
+   (lambda (part)
+     (let* ((pieces (split-string part "="))
+            (key (url-unhex-string (or (car pieces) "")))
+            (value (url-unhex-string
+                    (mapconcat #'identity (cdr pieces) "="))))
+       (cons key value)))
+   (split-string (or query "") "&" t)))
+
+(defun km-pass--query-value (name parameters)
+  "Return NAME from query PARAMETERS, comparing case-insensitively."
+  (cdr
+   (seq-find (lambda (parameter)
+               (km-pass--string-equal-ignore-case name (car parameter)))
+             parameters)))
+
+(defun km-pass-parse-otp-uri (uri)
+  "Parse non-secret metadata from an OTP authentication URI.
+
+Return a plist.  The secret parameter is deliberately omitted."
+  (setq uri (string-trim uri))
+  (unless (string-match "\\`otpauth://\\([^/]+\\)/\\(.+\\)\\'" uri)
+    (user-error "The QR code does not contain a valid otpauth URI"))
+  (let* ((type (downcase (match-string 1 uri)))
+         (payload (match-string 2 uri))
+         (question (string-match "[?]" payload))
+         (label (url-unhex-string
+                 (if question (substring payload 0 question) payload)))
+         (query (km-pass--query-parameters
+                 (and question (substring payload (1+ question)))))
+         (label-parts (split-string label ":[[:space:]]*"))
+         (label-issuer (and (> (length label-parts) 1)
+                            (car label-parts)))
+         (account (if (> (length label-parts) 1)
+                      (mapconcat #'identity (cdr label-parts) ":")
+                    label)))
+    (list :type type
+          :label label
+          :issuer (or (km-pass--query-value "issuer" query) label-issuer)
+          :account account
+          :algorithm (km-pass--query-value "algorithm" query)
+          :digits (km-pass--query-value "digits" query)
+          :period (km-pass--query-value "period" query)
+          :counter (km-pass--query-value "counter" query))))
+
+(defun km-pass--otp-description (metadata)
+  "Return a safe one-line description of OTP METADATA."
+  (string-join
+   (delq nil
+         (list (plist-get metadata :issuer)
+               (plist-get metadata :account)
+               (and (plist-get metadata :type)
+                    (upcase (plist-get metadata :type)))))
+   " — "))
+
+(defun km-pass--confirm-otp-import (metadata entry method)
+  "Ask to import OTP METADATA into ENTRY using METHOD."
+  (yes-or-no-p
+   (format "%s %s OTP%s%s %s? "
+           (capitalize (symbol-name method))
+           (upcase (or (plist-get metadata :type) "OTP"))
+           (if-let* ((issuer (plist-get metadata :issuer)))
+               (format " for %s" issuer)
+             "")
+           (if-let* ((account (plist-get metadata :account)))
+               (format " (%s)" account)
+             "")
+           (if (eq method 'append)
+               (format "to %s" entry)
+             (format "as %s" entry)))))
+
+(defun km-pass--import-otp-uri (uri entry)
+  "Import OTP URI into ENTRY and return ENTRY."
+  (let* ((metadata (km-pass-parse-otp-uri uri))
+         (method (if (km-pass-entry-exists-p entry) 'append 'insert)))
+    (unless (km-pass--confirm-otp-import metadata entry method)
+      (user-error "OTP import cancelled"))
+    (km-pass--pass
+     (list "otp" (symbol-name method) "--force" entry)
+     (concat (string-trim uri) "\n")
+     (format "Importing OTP into %s" entry))
+    (km-pass-refresh-open-browsers entry)
+    (message "Imported %s into %s"
+             (km-pass--otp-description metadata) entry)
+    entry))
+
+;;;###autoload
+(defun km-pass-import-otp-uri (entry uri)
+  "Select password-store ENTRY first, then import OTP URI into it."
+  (interactive
+   (list (km-pass--read-entry "Destination entry: " nil nil
+                              current-prefix-arg)
+         (read-passwd "OTP URI: " t)))
+  (km-pass--import-otp-uri uri entry))
+
+(defun km-pass-append-otp (entry otp-uri)
+  "Compatibility command that appends OTP-URI to ENTRY."
+  (interactive
+   (list (km-pass--read-entry "Destination entry: " nil nil
+                              current-prefix-arg)
+         (read-passwd "OTP URI: " t)))
+  (km-pass--import-otp-uri otp-uri entry))
+
+;;;###autoload
+(defun km-pass-copy-otp (entry)
+  "Copy the current one-time password for ENTRY."
+  (interactive
+   (list (km-pass--read-entry "Copy OTP from: " t nil
+                              current-prefix-arg)))
+  (km-pass--copy-sensitive
+   (string-trim
+    (km-pass--pass (list "otp" entry) nil
+                   (format "Getting OTP for %s" entry)))
+   (format "one-time code for %s" entry)))
+
+;;;###autoload
+(defun km-pass-show-otp-qr (entry)
+  "Display the terminal QR code for the OTP configured in ENTRY."
+  (interactive
+   (list (km-pass--read-entry "Show OTP QR for: " t nil
+                              current-prefix-arg)))
+  (let ((output
+         (km-pass--pass (list "otp" "uri" "--qrcode" entry)
+                        nil (format "Reading OTP QR for %s" entry)))
+        (buffer (get-buffer-create "*km-pass OTP QR*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert output)
+        (special-mode)
+        (setq-local km-pass-current-entry entry)
+        (setq-local header-line-format
+                    '(:eval (km-pass--entry-header-line)))))
+    (pop-to-buffer buffer)))
+
+;;; Screenshot discovery and live preview
+
+(defun km-pass--macos-screenshot-directory ()
+  "Return the configured macOS screenshot directory, if available."
+  (when (eq system-type 'darwin)
+    (condition-case nil
+        (let* ((result
+                (km-pass--call
+                 "defaults"
+                 '("read" "com.apple.screencapture" "location")))
+               (directory (string-trim
+                           (km-pass-process-result-stdout result))))
+          (when (and (zerop (km-pass-process-result-status result))
+                     (not (string-empty-p directory)))
+            (expand-file-name directory)))
+      (error nil))))
+
+(defun km-pass--screenshot-directories ()
+  "Return existing directories searched for screenshots."
+  (seq-filter
+   #'file-directory-p
+   (delete-dups
+    (mapcar #'expand-file-name
+            (or km-pass-screenshot-directories
+                (delq nil
+                      (list (km-pass--macos-screenshot-directory)
+                            (and (fboundp 'xdg-user-dir)
+                                 (ignore-errors (xdg-user-dir "DESKTOP")))
+                            "~/Desktop")))))))
+
+(defun km-pass--image-file-p (file)
+  "Return non-nil when FILE has a configured image extension."
+  (let ((extension (file-name-extension file)))
+    (and extension
+         (member (downcase extension)
+                 (mapcar #'downcase km-pass-screenshot-file-extensions)))))
+
+(defun km-pass--recent-screenshot-p (file now)
+  "Return non-nil when FILE is a recent supported image relative to NOW."
+  (and (file-regular-p file)
+       (file-readable-p file)
+       (km-pass--image-file-p file)
+       (or (not km-pass-screenshot-max-age)
+           (<= (float-time
+                (time-subtract
+                 now
+                 (file-attribute-modification-time (file-attributes file))))
+               km-pass-screenshot-max-age))))
+
+(defun km-pass-recent-screenshots ()
+  "Return recent screenshot paths, newest first."
+  (let ((now (current-time)) files)
+    (dolist (directory (km-pass--screenshot-directories))
+      (dolist (file (directory-files directory t directory-files-no-dot-files-regexp))
+        (when (km-pass--recent-screenshot-p file now)
+          (push file files))))
+    (sort (delete-dups files)
+          (lambda (left right)
+            (time-less-p
+             (file-attribute-modification-time (file-attributes right))
+             (file-attribute-modification-time (file-attributes left)))))))
+
+(defun km-pass--human-age (time)
+  "Return a short human-readable age for TIME."
+  (let ((seconds (max 0 (truncate (float-time (time-subtract
+                                                (current-time) time))))))
+    (cond
+     ((< seconds 60) "now")
+     ((< seconds 3600) (format "%dm ago" (/ seconds 60)))
+     ((< seconds 86400) (format "%dh ago" (/ seconds 3600)))
+     (t (format "%dd ago" (/ seconds 86400))))))
+
+(defun km-pass--screenshot-annotation (candidate)
+  "Return a completion annotation for screenshot CANDIDATE."
+  (when (file-exists-p candidate)
+    (let* ((attributes (file-attributes candidate))
+           (time (file-attribute-modification-time attributes))
+           (size (file-attribute-size attributes)))
+      (format "  %-8s %7.1f KB"
+              (km-pass--human-age time)
+              (/ size 1024.0)))))
+
+(defun km-pass--minibuffer-metadata ()
+  "Return completion metadata for the active minibuffer."
+  (completion-metadata (minibuffer-contents)
+                       minibuffer-completion-table
+                       minibuffer-completion-predicate))
+
+(declare-function vertico--candidate "ext:vertico")
+(declare-function vertico--update "ext:vertico")
+(declare-function ivy-state-current "ext:ivy")
+(declare-function ivy--expand-file-name "ext:ivy")
+
+(defun km-pass--selected-completion-candidate ()
+  "Return the candidate selected by the current completion UI."
+  (cond
+   ((and (bound-and-true-p vertico--input)
+         (fboundp 'vertico--candidate)
+         (fboundp 'vertico--update))
+    (vertico--update)
+    (vertico--candidate))
+   ((and (boundp 'ivy-last)
+         (boundp 'ivy-text)
+         (fboundp 'ivy-state-current))
+    (let ((candidate (ivy-state-current ivy-last)))
+      (if (stringp candidate) candidate ivy-text)))
+   ((minibufferp)
+    (let ((contents (minibuffer-contents)))
+      (if (test-completion contents
+                           minibuffer-completion-table
+                           minibuffer-completion-predicate)
+          contents
+        (car (completion-all-sorted-completions)))))))
+
+(defun km-pass-preview-image (file)
+  "Display image FILE in the `km-pass' preview side window."
+  (interactive "fImage: ")
+  (when (and file (file-readable-p file) (km-pass--image-file-p file))
+    (let* ((buffer (get-buffer-create km-pass--preview-buffer-name))
+           (window
+            (display-buffer-in-side-window
+             buffer '((side . right) (slot . 1) (window-width . 0.42)))))
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (condition-case err
+              (let* ((image (create-image file nil nil))
+                     (size (image-size image t))
+                     (edges (window-inside-pixel-edges window))
+                     (maximum-width (max 1 (- (nth 2 edges) (nth 0 edges) 24)))
+                     (maximum-height (max 1 (- (nth 3 edges) (nth 1 edges) 24)))
+                     (scale (min 1.0
+                                 (/ (float maximum-width) (car size))
+                                 (/ (float maximum-height) (cdr size))))
+                     (scaled-image
+                      (if (< scale 1.0)
+                          (create-image file nil nil
+                                        :width (max 1
+                                                    (floor (* scale
+                                                              (car size)))))
+                        image)))
+                (insert-image scaled-image))
+            (error
+             (insert (format "Cannot preview %s\n\n%s"
+                             file (error-message-string err)))))
+          (setq-local header-line-format (abbreviate-file-name file))
+          (special-mode))))))
+
+(defun km-pass-preview-selected-screenshot ()
+  "Preview the screenshot currently selected during completion."
+  (interactive)
+  (when-let* ((candidate (km-pass--selected-completion-candidate)))
+    (km-pass-preview-image candidate)))
+
+(defun km-pass--schedule-screenshot-preview ()
+  "Schedule preview of the current screenshot completion candidate."
+  (when (timerp km-pass--preview-timer)
+    (cancel-timer km-pass--preview-timer))
+  (let ((minibuffer (current-buffer)))
+    (setq km-pass--preview-timer
+          (run-with-idle-timer
+           km-pass-preview-delay nil
+           (lambda ()
+             (when (buffer-live-p minibuffer)
+               (with-current-buffer minibuffer
+                 (when (minibufferp)
+                   (km-pass-preview-selected-screenshot)))))))))
+
+(defun km-pass--finish-screenshot-completion ()
+  "Clean up screenshot completion preview state."
+  (when (timerp km-pass--preview-timer)
+    (cancel-timer km-pass--preview-timer))
+  (setq km-pass--preview-timer nil)
+  (when-let* ((buffer (get-buffer km-pass--preview-buffer-name)))
+    (kill-buffer buffer)))
+
+(defun km-pass--read-screenshot ()
+  "Read a recent screenshot with live preview."
+  (let ((screenshots (km-pass-recent-screenshots)))
+    (unless screenshots
+      (user-error
+       "No recent images found; customize `km-pass-screenshot-directories'"))
+    (let ((completion-extra-properties
+           `(:annotation-function ,#'km-pass--screenshot-annotation
+             :category km-pass-screenshot)))
+      (minibuffer-with-setup-hook
+          (lambda ()
+            (define-key (current-local-map) (kbd "C-j")
+                        #'km-pass-preview-selected-screenshot)
+            (add-hook 'post-command-hook
+                      #'km-pass--schedule-screenshot-preview nil t)
+            (add-hook 'minibuffer-exit-hook
+                      #'km-pass--finish-screenshot-completion nil t)
+            (km-pass--schedule-screenshot-preview))
+        (completing-read "OTP screenshot: " screenshots nil t nil
+                         'km-pass-screenshot-history (car screenshots))))))
+
+(defun km-pass-decode-otp-image (file)
+  "Decode FILE and return one OTP URI.
+
+If the image contains several OTP QR codes, ask which safe metadata label to
+use; secret query parameters are never shown as completion candidates."
+  (unless (and (file-regular-p file) (file-readable-p file))
+    (user-error "Image is not a readable regular file: %s" file))
+  (let* ((result (km-pass--call km-pass-zbarimg-program
+                                (list "-q" "--raw" file)))
+         (output (km-pass--ensure-success result "Decoding QR image"))
+         (uris (delete-dups
+                (seq-filter
+                 (lambda (line) (string-match-p "\\`otpauth://" line))
+                 (mapcar #'string-trim (split-string output "\n" t))))))
+    (pcase uris
+      ('() (user-error "No otpauth QR code was found in %s"
+                       (file-name-nondirectory file)))
+      (`(,uri) uri)
+      (_
+       (let ((candidates
+              (cl-loop for uri in uris
+                       for index from 1
+                       for metadata = (km-pass-parse-otp-uri uri)
+                       collect
+                       (cons (format "%d. %s" index
+                                     (km-pass--otp-description metadata))
+                             uri))))
+         (cdr (assoc (completing-read "Several OTP codes found: "
+                                      candidates nil t)
+                     candidates)))))))
+
+(defun km-pass--cleanup-imported-screenshot (file)
+  "Apply `km-pass-imported-screenshot-action' to FILE."
+  (let ((action
+         (if (eq km-pass-imported-screenshot-action 'ask)
+             (caddr
+              (read-multiple-choice
+               (format "What should happen to %s? "
+                       (file-name-nondirectory file))
+               '((?k "keep it" keep)
+                 (?t "move it to Trash" trash)
+                 (?d "delete it permanently" delete))))
+           km-pass-imported-screenshot-action)))
+    (pcase action
+      ('keep nil)
+      ('trash
+       (let ((delete-by-moving-to-trash t))
+         (delete-file file))
+       (message "Moved %s to Trash" (file-name-nondirectory file)))
+      ('delete
+       (when (or (not (eq km-pass-imported-screenshot-action 'ask))
+                 (yes-or-no-p (format "Permanently delete %s? " file)))
+         (delete-file file)
+         (message "Deleted %s" file))))))
+
+;;;###autoload
+(defun km-pass-import-otp-screenshot (&optional entry image)
+  "Import an OTP QR screenshot IMAGE into password-store ENTRY.
+
+When called interactively, select ENTRY first and then select IMAGE with live
+preview."
+  (interactive
+   (list (km-pass--read-entry "Destination entry: " nil nil
+                              current-prefix-arg)
+         (km-pass--read-screenshot)))
+  (let* ((entry (or entry
+                    (km-pass--read-entry "Destination entry: " nil)))
+         (image (or image (km-pass--read-screenshot)))
+         (uri (km-pass-decode-otp-image image)))
+    (km-pass--import-otp-uri uri entry)
+    (condition-case err
+        (km-pass--cleanup-imported-screenshot image)
+      (error
+       (message "OTP was imported, but screenshot cleanup failed: %s"
+                (error-message-string err))))
+    (when (and km-pass-copy-otp-after-import
+               (yes-or-no-p "Copy the current one-time code? "))
+      (km-pass-copy-otp entry))
+    entry))
+
+(defun km-pass-append-otp-from-image (entry qr-image-filename)
+  "Compatibility wrapper to import QR-IMAGE-FILENAME into ENTRY."
+  (interactive
+   (list (km-pass--read-entry "Destination entry: " nil nil
+                              current-prefix-arg)
+         (km-pass--read-screenshot)))
+  (km-pass-import-otp-screenshot entry qr-image-filename))
+
+(defun km-pass-has-secret-p (entry)
+  "Return non-nil when ENTRY has a non-empty password."
+  (let ((secret (km-pass-get-field entry 'secret t)))
+    (and secret (not (string-empty-p secret)))))
+
+(defun km-pass-has-username-p (entry)
+  "Return non-nil when ENTRY has a preferred username field."
+  (and (km-pass-get-field entry km-pass-user-fields t) t))
+
+(defun km-pass-has-url-p (entry)
+  "Return non-nil when ENTRY has a preferred URL field."
+  (and (km-pass-get-field entry km-pass-url-fields t) t))
+
+(defun km-pass-has-otp-auth-p (entry)
+  "Return non-nil when ENTRY contains an OTP authentication URI."
+  (condition-case nil
+      (and (km-pass-entry-data-otp-uris (km-pass-read-entry-data entry)) t)
+    (error nil)))
+
+;;; Diagnostics
+
+(defun km-pass--diagnostic-program (program args)
+  "Return diagnostic lines for PROGRAM invoked with ARGS."
+  (condition-case err
+      (let* ((resolved (km-pass--resolve-program program))
+             (result (km-pass--call resolved args))
+             (version (car (split-string
+                            (concat (km-pass-process-result-stdout result)
+                                    (km-pass-process-result-stderr result))
+                            "\n" t))))
+        (list (format "  executable: %s" resolved)
+              (format "  status: %s"
+                      (if (zerop (km-pass-process-result-status result))
+                          "available" "failed"))
+              (format "  version: %s" (or version "unknown"))))
+    (error (list (format "  status: unavailable (%s)"
+                         (error-message-string err))))))
+
+;;;###autoload
+(defun km-pass-doctor ()
+  "Display non-secret diagnostics for the `km-pass' environment."
+  (interactive)
+  (let ((buffer (get-buffer-create "*km-pass doctor*"))
+        (store (km-pass--store-directory)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (propertize "km-pass diagnostics\n\n"
+                            'face '(:height 1.3 :weight bold)))
+        (insert "pass\n"
+                (string-join
+                 (km-pass--diagnostic-program km-pass-program '("--version"))
+                 "\n")
+                "\n\n")
+        (insert "zbarimg\n"
+                (string-join
+                 (km-pass--diagnostic-program
+                  km-pass-zbarimg-program '("--version"))
+                 "\n")
+                "\n\n")
+        (insert "password store\n"
+                (format "  directory: %s\n" store)
+                (format "  readable: %s\n"
+                        (if (file-readable-p store) "yes" "no"))
+                (format "  entries: %d\n\n" (length (km-pass-list-entries))))
+        (insert "screenshots\n"
+                (format "  directories: %s\n"
+                        (if-let* ((directories
+                                   (km-pass--screenshot-directories)))
+                            (string-join directories ", ")
+                          "none"))
+                (format "  recent images: %d\n\n"
+                        (length (km-pass-recent-screenshots))))
+        (insert "Emacs\n"
+                (format "  version: %s\n" emacs-version)
+                (format "  system: %s\n" system-type)
+                (format "  PNG support: %s\n"
+                        (if (image-type-available-p 'png) "yes" "no")))
+        (goto-char (point-min))
+        (special-mode)))
+    (pop-to-buffer buffer)))
+
+;;; Transient interfaces
+
+(defun km-pass-open-store-directory ()
+  "Open the password-store directory in Dired."
+  (interactive)
+  (dired (km-pass--store-directory)))
+
+(declare-function magit-status "ext:magit")
+
+(defun km-pass-open-store-magit ()
+  "Open the password-store repository in Magit."
+  (interactive)
+  (unless (require 'magit nil t)
+    (user-error "Magit is not installed"))
+  (magit-status (km-pass--store-directory)))
 
 ;;;###autoload (autoload 'km-pass-transient "km-pass" nil t)
 (transient-define-prefix km-pass-transient ()
-  "A transient menu for managing password store (pass) entries."
-  ["Passwords"
+  "Global command interface for `km-pass'."
+  ["Password store"
+   ["Open"
+    ("o" "Browser" km-pass)
+    ("v" "View entry" km-pass-view)]
    ["Copy"
     ("w" "Password" km-pass-copy-password)
-    ("o" "OTP" password-store-otp-token-copy)
     ("u" "Username" km-pass-copy-username)
-    ("f" "Other field" password-store-copy-field)
-    ""
-    ("p" "Open pass" pass)
-    ("U" "Browse URL" password-store-url)]
-   [("i" "Insert" password-store-insert)
-    ("g" "Generate" password-store-generate)
-    ("R" "Rename" password-store-rename)
-    ("D" "Delete" password-store-remove)
-    ("a" "Append OTP from an image" km-pass-append-otp-from-image)
-    ("r" "Append OTP from URI" km-pass-append-otp)
-    ""
-    ("." "Read entry and prompt for the action" km-pass-act)]])
+    ("f" "Another field" km-pass-copy-entry-field)
+    ("t" "One-time code" km-pass-copy-otp)]
+   ["Create and manage"
+    ("n" "New entry" km-pass-new)
+    ("g" "Generate password" km-pass-generate)
+    ("e" "Edit entry" km-pass-edit)
+    ("r" "Rename or move" km-pass-rename)
+    ("d" "Delete entry" km-pass-delete)]
+   ["OTP"
+    ("a" "Import screenshot" km-pass-import-otp-screenshot)
+    ("i" "Import URI" km-pass-import-otp-uri)
+    ("q" "Show QR code" km-pass-show-otp-qr)]
+   ["Tools"
+    ("D" "Diagnose setup" km-pass-doctor)
+    ("F" "Open store directory" km-pass-open-store-directory)
+    ("M" "Open in Magit" km-pass-open-store-magit)]])
 
+;;;###autoload (autoload 'km-pass-entry-transient "km-pass" nil t)
+(transient-define-prefix km-pass-entry-transient ()
+  "Contextual command interface for the current password entry."
+  ["Current entry"
+   ["Open and copy"
+    ("RET" "View" km-pass-view)
+    ("p" "Copy password" km-pass-copy-password)
+    ("u" "Copy username" km-pass-copy-username)
+    ("f" "Copy field" km-pass-copy-entry-field)
+    ("b" "Browse URL" km-pass-browse-url)]
+   ["OTP"
+    ("o" "Copy one-time code" km-pass-copy-otp)
+    ("a" "Import screenshot" km-pass-import-otp-screenshot)
+    ("i" "Import URI" km-pass-import-otp-uri)
+    ("q" "Show QR code" km-pass-show-otp-qr)]
+   ["Manage"
+    ("e" "Edit" km-pass-edit)
+    ("g" "Generate password" km-pass-generate)
+    ("r" "Rename or move" km-pass-rename)
+    ("d" "Delete" km-pass-delete)]
+   ["Navigation"
+    ("j" "Next entry" next-line :transient t)
+    ("k" "Previous entry" previous-line :transient t)
+    ("G" "Refresh browser" km-pass-refresh :if-mode km-pass-mode)]])
+
+;; Compatibility entry points from km-pass 0.1.
+(defalias 'km-pass-mode-transient #'km-pass-entry-transient)
+
+(defun km-pass-act (entry)
+  "Open ENTRY and display its contextual action transient."
+  (interactive
+   (list (km-pass--read-entry "Act on entry: " t nil
+                              current-prefix-arg)))
+  (km-pass-view entry)
+  (km-pass-entry-transient))
 
 (provide 'km-pass)
 ;;; km-pass.el ends here

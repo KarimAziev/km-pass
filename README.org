@@ -1,47 +1,221 @@
 #+OPTIONS: ^:nil tags:nil num:nil
 
-* About
+* km-pass
 
-Extra utils for =pass=.
+=km-pass= is a complete, opinionated Emacs interface for the [[https://www.passwordstore.org/][pass]] - standard Unix
+password manager. It provides:
 
-* Table of Contents                                       :TOC_2_gh:QUOTE:
-#+BEGIN_QUOTE
-- [[#about][About]]
-- [[#requirements][Requirements]]
-- [[#installation][Installation]]
-  - [[#with-use-package-and-straightel][With use-package and straight.el]]
-  - [[#manual-installation][Manual installation]]
-#+END_QUOTE
+- a searchable password-store browser;
+- contextual Transient menus;
+- masked entry viewing and in-memory editing;
+- password generation, rename, move, and deletion;
+- timed clearing of passwords, fields, and one-time codes from the clipboard;
+- visual OTP import from screenshots with live image preview;
+- macOS-aware screenshot and Homebrew executable discovery; and
+- a diagnostic command for setup problems.
 
 * Requirements
 
-| Name  | Version |
-|-------+---------|
-| Emacs |    28.1 |
+The minimum supported Emacs version is 28.1.
 
+| Program  | Description                               |
+|----------+-------------------------------------------|
+| [[https://www.passwordstore.org/][pass]]     | The standard unix password manager        |
+| [[https://github.com/tadfisher/pass-otp][pass-otp]] | The command-line extension                |
+| [[https://github.com/mchehab/zbar][zbarimg]]  | QR code reader used for visual OTP import |
+
+On macOS with Homebrew:
+
+#+begin_src shell :eval no
+brew install pass pass-otp zbar gnupg
+#+end_src
+
+The OTP packages are needed only for OTP operations.  Basic password browsing,
+copying, editing, and generation require =pass= and GPG.
 
 * Installation
 
 ** With use-package and straight.el
+
 #+begin_src elisp :eval no
 (use-package km-pass
   :straight (km-pass
              :repo "KarimAziev/km-pass"
              :type git
-             :host github))
+             :host github)
+  :bind (("C-c p" . km-pass-transient)
+         ("C-c P" . km-pass)))
 #+end_src
 
 ** Manual installation
-
-Download the source code and put it wherever you like, e.g. into =~/.emacs.d/km-pass/=
 
 #+begin_src shell :eval no
 git clone https://github.com/KarimAziev/km-pass.git ~/.emacs.d/km-pass/
 #+end_src
 
-Add the downloaded directory to the load path:
-
 #+begin_src elisp :eval no
 (add-to-list 'load-path "~/.emacs.d/km-pass/")
 (require 'km-pass)
 #+end_src
+
+* Start here
+
+- =M-x km-pass= opens the password-store browser.
+- =M-x km-pass-transient= opens the global command interface.
+- =M-x km-pass-import-otp-screenshot= runs the visual OTP workflow.
+- =M-x km-pass-doctor= explains setup and executable-discovery problems.
+
+The browser lists encrypted entry filenames without decrypting them.  An entry
+is decrypted only when an operation explicitly needs its contents.
+
+* Visual OTP workflow
+
+The primary OTP workflow is deliberately short:
+
+1. Take a screenshot of the QR code.
+2. Run =M-x km-pass-import-otp-screenshot=.
+3. Select the destination entry.
+4. Move through recent screenshots; the selected image appears in a side-window
+   preview.  Type =C-j= to request the preview manually.
+5. Select the screenshot.
+6. =km-pass= decodes the QR code and displays only safe metadata such as issuer,
+   account, OTP type, digits, and period.  The secret seed is not displayed.
+7. Confirm the operation.
+8. Choose whether to keep, trash, or delete the screenshot.
+
+When the destination already exists, =km-pass= appends the OTP URI.  Otherwise,
+it creates a new OTP entry.  The user does not need to choose between the
+low-level =pass otp append= and =pass otp insert= verbs.
+
+Recent screenshots are sorted newest first.  On macOS, =km-pass= reads the
+configured screenshot destination and falls back to =~/Desktop=.  Customize
+=km-pass-screenshot-directories= to search other locations.
+
+* Browser
+
+The browser uses =tabulated-list-mode=, preserving normal Emacs navigation and
+sorting behavior.
+
+| Key          | Action                                          |
+|--------------+-------------------------------------------------|
+| =RET=        | View the entry with its password masked         |
+| =SPC= or =.= | Open the contextual entry transient             |
+| =c=          | Copy password                                   |
+| =u=          | Copy preferred username                         |
+| =o=          | Copy current one-time code                      |
+| =f=          | Copy another field                              |
+| =b=          | Browse the preferred URL                        |
+| =a=          | Import an OTP screenshot into the current entry |
+| =n=          | Create a new entry                              |
+| =N=          | Generate a password                             |
+| =e=          | Edit the current entry                          |
+| =r=          | Rename or move the current entry                |
+| =d=          | Delete the current entry                        |
+| =/=          | Filter visible entries                          |
+| =G=          | Refresh                                         |
+| =?=          | Open the global transient                       |
+| =q=          | Quit the browser window                         |
+
+
+* Entry context and prefix arguments
+
+=km-pass= does not keep a globally selected or remembered entry.  Commands run
+from an ordinary buffer, including an Emacs Lisp buffer, always prompt for an
+entry.
+
+Only dedicated buffers have implicit context:
+
+- a browser command uses the entry on the current row;
+- an entry-view command uses the entry owned by that view; and
+- an entry-edit command uses the entry owned by that editor.
+
+The context is buffer-local and is displayed in the buffer's header line.  It
+cannot leak into unrelated buffers.  Use a prefix argument, for example
+=C-u M-x km-pass-copy-password=, to force an entry prompt even from a dedicated
+entry buffer or browser row.
+
+* Entry viewing and editing
+
+Entry views mask the password by default.  Type =v= to reveal it temporarily;
+it is masked again after ten seconds.  Copy, OTP, URL, edit, and transient
+commands are available directly from the view.  The header line always names
+the entry owned by the buffer.
+
+=km-pass-edit= decrypts the entry into a non-file-visiting buffer.  The buffer
+does not create auto-save files, backup files, or lockfiles.
+
+- =C-c C-c= sends the complete buffer to =pass insert --multiline --force= over
+  standard input and closes it.
+- =C-c C-k= discards the editing buffer after confirmation.
+
+No plaintext temporary file is used by the editor.
+
+* Clipboard policy
+
+=km-pass= has one clipboard implementation for passwords, usernames, arbitrary
+fields, and one-time codes.  It remembers the exact kill-ring cell that it
+created and clears it after =km-pass-clipboard-timeout= seconds.  Messages never
+contain the copied value.
+
+#+begin_src elisp :eval no
+(setq km-pass-clipboard-timeout 30)
+#+end_src
+
+Set it to nil to disable automatic clearing.
+
+* Configuration
+
+#+begin_src elisp :eval no
+;; Explicit executable paths are useful when GUI Emacs has a smaller PATH.
+(setq km-pass-program "/opt/homebrew/bin/pass")
+(setq km-pass-zbarimg-program "/opt/homebrew/bin/zbarimg")
+
+;; Search screenshots in these directories instead of auto-discovery.
+(setq km-pass-screenshot-directories
+      '("~/Desktop" "~/Downloads"))
+
+;; Only offer images from the last day.
+(setq km-pass-screenshot-max-age (* 24 60 60))
+
+;; Move successfully imported screenshots to Trash without asking.
+(setq km-pass-imported-screenshot-action 'trash)
+
+;; Keep imported screenshots.
+(setq km-pass-imported-screenshot-action 'keep)
+
+;; Customize entry-field conventions.
+(setq km-pass-user-fields '("login" "username" "email"))
+(setq km-pass-url-fields '("url" "website"))
+
+;; Default generated password length.
+(setq km-pass-password-length 40)
+#+end_src
+
+The screenshot cleanup choices are =keep=, =ask=, =trash=, and =delete=.  The
+default is =ask=.  Cleanup happens only after =pass-otp= reports success.
+
+* Diagnostics
+
+Run =M-x km-pass-doctor=.  It reports non-secret information about:
+
+- the resolved =pass= executable and version;
+- the resolved =zbarimg= executable and version;
+- the password-store directory and entry count;
+- screenshot directories and recent-image count;
+- Emacs, operating system, and PNG support.
+
+On macOS, if =zbarimg= is missing, install the Homebrew =zbar= formula—not the
+Debian/Ubuntu =zbar-tools= package.  If commands work in Terminal but not GUI
+Emacs, customize the executable variables or repair =exec-path=.
+
+* Security notes
+
+- Entry listing never decrypts entries.
+- External tools are called with argument lists; no shell command is built.
+- OTP URIs are sent to =pass-otp= through standard input rather than process
+  arguments.
+- OTP confirmation and completion display metadata but never the seed.
+- Editing uses a non-file buffer and does not write plaintext temporary files.
+- Viewing an entry necessarily puts decrypted data in Emacs memory.  Close the
+  view when it is no longer needed.
+- Screenshot cleanup is performed only after a confirmed successful import.
