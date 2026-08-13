@@ -171,6 +171,44 @@ contain the copied value.
 
 Set it to nil to disable automatic clearing.
 
+* Auth-source integration
+
+Emacs includes an =auth-source-pass= backend that lets packages such as Gnus,
+TRAMP, ERC, and SMTP clients obtain credentials from a standard password store.
+Enable it for the same store used by =km-pass= with:
+
+#+begin_src elisp :eval no
+(with-eval-after-load 'km-pass
+  (km-pass-auth-source-enable))
+#+end_src
+
+The integration is opt-in.  Enabling it points =auth-source-pass-filename= at
+the directory resolved from =km-pass-store-directory=, adds =password-store= to
+=auth-sources=, and clears earlier cached authentication searches.  Successful
+=km-pass= edits, password generation, renames, deletions, and OTP imports also
+clear the cache when both packages still point at the same store.
+
+The entry name supplies the host, user, and optional port used for matching.
+For example, an entry named =example.com/alice= can contain:
+
+#+begin_example
+the password is the first line
+user: alice
+url: https://example.com
+#+end_example
+
+It can then satisfy a search such as:
+
+#+begin_src elisp :eval no
+(auth-source-search :host "example.com"
+                    :user "alice"
+                    :require '(:secret)
+                    :max 1)
+#+end_src
+
+The =:secret= returned by =auth-source= may be a function.  Packages should use
+=auth-info-password= to obtain its value rather than assuming a plain string.
+
 * Configuration
 
 #+begin_src elisp :eval no

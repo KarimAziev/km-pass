@@ -8,6 +8,35 @@
 (require 'cl-lib)
 (require 'km-pass)
 
+(ert-deftest km-pass-auth-source-enable-uses-km-pass-store ()
+  (require 'auth-source-pass)
+  (let ((auth-sources '("~/.authinfo"))
+        (auth-source-pass-filename "/somewhere/else")
+        (km-pass-store-directory "/tmp/km-pass-auth-source-store")
+        cache-forgotten)
+    (cl-letf (((symbol-function 'auth-source-forget-all-cached)
+               (lambda () (setq cache-forgotten t))))
+      (km-pass-auth-source-enable)
+      (should (memq 'password-store auth-sources))
+      (should (equal auth-source-pass-filename
+                     "/tmp/km-pass-auth-source-store/"))
+      (should (km-pass-auth-source-enabled-p))
+      (should cache-forgotten))))
+
+(ert-deftest km-pass-auth-source-cache-is-forgotten-only-for-shared-store ()
+  (require 'auth-source-pass)
+  (let ((auth-sources '(password-store))
+        (auth-source-pass-filename "/tmp/km-pass-shared-store")
+        (km-pass-store-directory "/tmp/km-pass-shared-store")
+        (forgotten 0))
+    (cl-letf (((symbol-function 'auth-source-forget-all-cached)
+               (lambda () (cl-incf forgotten))))
+      (km-pass--auth-source-forget-cache)
+      (should (= forgotten 1))
+      (setq auth-source-pass-filename "/tmp/a-different-store")
+      (km-pass--auth-source-forget-cache)
+      (should (= forgotten 1)))))
+
 (ert-deftest km-pass-parse-entry-preserves-fields-and-otp ()
   (let* ((text (concat "correct horse battery staple\n"
                        "user: person@example.com\n"
@@ -315,7 +344,7 @@
                      '("otp" "insert" "--force" "example/user"))))))
 
 (ert-deftest km-pass-generation-preserves-existing-entry-fields ()
-  (let (pass-args
+  (let (pass-args cache-forgotten
         (answers '(t nil)))
     (cl-letf (((symbol-function 'km-pass-entry-exists-p) (lambda (_) t))
               ((symbol-function 'yes-or-no-p)
@@ -325,11 +354,14 @@
                  (setq pass-args args)
                  ""))
               ((symbol-function 'km-pass-refresh-open-browsers)
-               (lambda (&optional _) nil)))
+               (lambda (&optional _) nil))
+              ((symbol-function 'km-pass--auth-source-forget-cache)
+               (lambda () (setq cache-forgotten t))))
       (let ((inhibit-message t))
         (km-pass-generate "example/user" 32))
       (should (equal pass-args
-                     '("generate" "--in-place" "example/user" "32"))))))
+                     '("generate" "--in-place" "example/user" "32")))
+      (should cache-forgotten))))
 
 (ert-deftest km-pass-decode-image-rejects-non-otp-qr ()
   (let ((image (make-temp-file "km-pass-image-" nil ".png")))

@@ -44,6 +44,9 @@
 (require 'url-parse)
 (require 'url-util)
 
+(declare-function auth-source-forget-all-cached "auth-source")
+(declare-function auth-source-pass-enable "auth-source-pass")
+
 (defgroup km-pass nil
   "A modern Emacs interface for the standard Unix password manager."
   :group 'tools
@@ -198,6 +201,38 @@ Set this to nil to include images regardless of age."
     (or km-pass-store-directory
         (getenv "PASSWORD_STORE_DIR")
         "~/.password-store"))))
+
+;;;###autoload
+(defun km-pass-auth-source-enable ()
+  "Expose the password store used by `km-pass' through `auth-source'.
+
+This uses the `auth-source-pass' backend bundled with Emacs and points it at
+the directory resolved from `km-pass-store-directory'.  Enabling the backend
+also forgets existing `auth-source' cache entries so earlier failed searches
+do not hide credentials from the newly enabled store."
+  (interactive)
+  (require 'auth-source-pass)
+  (set-default 'auth-source-pass-filename (km-pass--store-directory))
+  (auth-source-pass-enable)
+  (when (called-interactively-p 'interactive)
+    (message "Enabled auth-source for %s" (km-pass--store-directory))))
+
+(defun km-pass-auth-source-enabled-p ()
+  "Return non-nil when `auth-source-pass' uses the `km-pass' store."
+  (and (featurep 'auth-source-pass)
+       (boundp 'auth-sources)
+       (memq 'password-store (symbol-value 'auth-sources))
+       (boundp 'auth-source-pass-filename)
+       (stringp (symbol-value 'auth-source-pass-filename))
+       (equal (file-name-as-directory
+               (expand-file-name
+                (symbol-value 'auth-source-pass-filename)))
+              (km-pass--store-directory))))
+
+(defun km-pass--auth-source-forget-cache ()
+  "Forget cached authentication results for the enabled `km-pass' store."
+  (when (km-pass-auth-source-enabled-p)
+    (auth-source-forget-all-cached)))
 
 (defun km-pass--program-candidates (program)
   "Return plausible executable paths for PROGRAM."
@@ -620,6 +655,7 @@ Use \\[km-pass-edit-save] to send the contents to pass and
     (km-pass--pass (list "insert" "--multiline" "--force" entry)
                    contents
                    (format "Saving %s" entry))
+    (km-pass--auth-source-forget-cache)
     (set-buffer-modified-p nil)
     (let ((buffer (current-buffer)))
       (km-pass-refresh-open-browsers entry)
@@ -657,6 +693,7 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
              (when no-symbols (list "--no-symbols"))
              (list entry (number-to-string length)))
      nil (format "Generating password for %s" entry))
+    (km-pass--auth-source-forget-cache)
     (km-pass-refresh-open-browsers entry)
     (message "Generated a %d-character password for %s" length entry)
     (when (yes-or-no-p "Edit fields for this entry now? ")
@@ -688,6 +725,7 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
                            (list "--force"))
                          (list entry new-entry))
                  nil (format "Renaming %s" entry))
+  (km-pass--auth-source-forget-cache)
   (when (and (local-variable-p 'km-pass-current-entry)
              (equal km-pass-current-entry entry))
     (setq km-pass-current-entry new-entry)
@@ -708,6 +746,7 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
   (when (yes-or-no-p (format "Permanently delete %s? " entry))
     (km-pass--pass (list "rm" "--force" entry)
                    nil (format "Deleting %s" entry))
+    (km-pass--auth-source-forget-cache)
     (km-pass-refresh-open-browsers)
     (message "Deleted %s" entry)))
 
@@ -1028,6 +1067,7 @@ Return a plist.  The secret parameter is deliberately omitted."
      (list "otp" (symbol-name method) "--force" entry)
      (concat (string-trim uri) "\n")
      (format "Importing OTP into %s" entry))
+    (km-pass--auth-source-forget-cache)
     (km-pass-refresh-open-browsers entry)
     (message "Imported %s into %s"
              (km-pass--otp-description metadata) entry)

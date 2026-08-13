@@ -10,6 +10,8 @@
 - Added one consistent clipboard timeout implementation for sensitive values.
 - Rebuilt OTP URI and screenshot import around direct =pass-otp= and =zbarimg=
   calls.
+- Added opt-in integration with Emacs's native =auth-source-pass= backend and
+  cache invalidation after password-store changes.
 
 * 0.1.0
 
