@@ -1,0 +1,17 @@
+#+TITLE: km-pass changelog
+
+* 0.2.0     2026-08-13
+
+- Replaced the =password-store=, =password-store-otp=, and =pass.el= Emacs
+  dependencies with a direct, shell-free =pass= process layer.
+- Added a tabulated password-store browser and contextual Transient interfaces.
+- Added masked entry viewing and a non-file secure editing buffer.
+- Added direct copy, field, URL, generation, rename, move, and delete operations.
+- Added one consistent clipboard timeout implementation for sensitive values.
+- Rebuilt OTP URI and screenshot import around direct =pass-otp= and =zbarimg=
+  calls.
+
+* 0.1.0
+
+- Initial collection of utilities around the =password-store=, =pass.el=, and
+  =password-store-otp= Emacs packages.
