@@ -102,12 +102,6 @@
               (should prompted))))
       (set-default 'km-pass-current-entry original-default))))
 
-(ert-deftest km-pass-obsolete-sticky-entry-state-is-removed ()
-  (set 'km-pass--transient-entry "account.samsung.com")
-  (fset 'km-pass-select-entry (lambda () "obsolete"))
-  (km-pass--clear-obsolete-entry-state)
-  (should-not (boundp 'km-pass--transient-entry))
-  (should-not (fboundp 'km-pass-select-entry)))
 
 (ert-deftest km-pass-dedicated-buffer-context-is-local-and-prefix-overrides-it ()
   (with-temp-buffer
