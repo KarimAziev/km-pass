@@ -163,13 +163,6 @@ Set this to nil to include images regardless of age."
 (defvar-local km-pass-current-entry nil
   "The entry owned by the current dedicated `km-pass' buffer.")
 
-(defun km-pass--substitute-command-keys (string)
-  "Substitute command key references in STRING for the current buffer.
-
-STRING uses the notation documented by `substitute-command-keys'.  Keeping
-key hints in this form makes them follow user customizations and the active
-local keymap."
-  (substitute-command-keys string))
 
 (defun km-pass--entry-header-line ()
   "Return a header line displaying `km-pass-current-entry'."
@@ -179,7 +172,7 @@ local keymap."
    " — "
    (propertize (or km-pass-current-entry "no entry") 'face 'bold)
    (if (derived-mode-p 'km-pass-edit-mode)
-       (km-pass--substitute-command-keys
+       (substitute-command-keys
         "   \\[km-pass-edit-save] saves; \\[km-pass-edit-cancel] cancels")
      "")))
 (defvar km-pass--clipboard-cell nil)
@@ -611,7 +604,7 @@ Use \\[km-pass-edit-save] to send the contents to pass and
     (set-buffer-modified-p t)
     (goto-char (point-min))
     (message
-     (km-pass--substitute-command-keys
+     (substitute-command-keys
       "Enter the password on the first line; \\[km-pass-edit-save] saves"))))
 
 (defun km-pass-edit-save ()
@@ -779,11 +772,12 @@ With optional NO-SYMBOLS, ask pass to avoid symbols."
      (when km-pass-view-secret-visible 'warning))
     (dolist (field (km-pass-entry-data-fields data))
       (unless (km-pass--otp-uri-p (cdr field))
-        (km-pass--insert-view-line (concat (car field) ":") (cdr field))))
+        (km-pass--insert-view-line (concat (car field) ":")
+                                   (cdr field))))
     (when (km-pass-entry-data-otp-uris data)
       (km-pass--insert-view-line "OTP" "configured" 'success))
     (insert "\n"
-            (km-pass--substitute-command-keys
+            (substitute-command-keys
              (concat "\\[km-pass-copy-password] password   "
                      "\\[km-pass-copy-username] username   "
                      "\\[km-pass-copy-entry-field] field   "
