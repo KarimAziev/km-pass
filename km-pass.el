@@ -617,13 +617,21 @@ Use \\[km-pass-edit-save] to send the contents to pass and
     (set-buffer-modified-p nil)
     (goto-char (point-min))))
 
+(defun km-pass--get-region ()
+  "Return trimmed active region text, unless empty."
+  (when (use-region-p)
+    (let ((str (string-trim (buffer-substring-no-properties (region-beginning)
+                                                            (region-end)))))
+      (unless (string-empty-p str)
+        str))))
+
 ;;;###autoload
 (defun km-pass-new (entry)
   "Create a new password-store ENTRY in a secure edit buffer."
   (interactive
    (list
     (completing-read "New entry: " (km-pass-list-entries)
-                     nil nil nil 'km-pass-entry-history)))
+                     nil nil (km-pass--get-region) 'km-pass-entry-history)))
   (when (string-empty-p entry)
     (user-error "Entry name cannot be empty"))
   (when (km-pass-entry-exists-p entry)
